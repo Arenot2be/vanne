@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"vanne/core"
+	"vanne/tr"
 )
 
 type app struct {
@@ -34,11 +35,17 @@ var apps = []app{
 	{"Partage de fichiers", "System", "", "", "192.168.1.20", 445, 400e3, 5e3, false},
 }
 
+// english donne des noms anglais au trafic fictif, pour les captures d'écran.
+var english = map[string]string{"Navigateur": "Web browser", "Jeu en ligne": "Online game", "Sauvegarde en ligne": "Cloud backup", "Partage de fichiers": "File sharing"}
+
 type Res struct{}
 
 func (Res) Owner(_ uint8, l, _ netip.AddrPort) (uint32, bool) { return uint32(l.Port()), true }
 func (Res) Proc(pid uint32) core.ProcInfo {
 	a := apps[(pid-50000)%uint32(len(apps))]
+	if n := english[a.name]; n != "" && tr.Lang() == "en" {
+		a.name = n
+	}
 	return core.ProcInfo{Name: a.name, Path: a.path, Service: a.svc, User: `PC\moi`}
 }
 

@@ -5,6 +5,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -37,6 +38,7 @@ import (
 
 	"vanne/core"
 	"vanne/store"
+	"vanne/tr"
 )
 
 //go:embed web
@@ -79,9 +81,10 @@ func New(e *core.Engine, st *store.Store, dir string) (*Server, error) {
 		Icon: func(string) []byte { return nil }, Changed: func() {}, Info: map[string]any{}}
 	c, err := st.LoadConfig()
 	if err != nil {
-		s.remErr = "Réglages illisibles, remis à zéro : " + err.Error()
+		s.remErr = fmt.Sprintf(tr.T("Réglages illisibles, remis à zéro : %v"), err)
 	}
 	s.cfg = c
+	tr.Apply(c.Settings.Language)
 	if err := e.SetConfig(c); err != nil {
 		return nil, err
 	}
@@ -123,9 +126,10 @@ func (s *Server) update(f func(c *core.Config) error) error {
 	}
 	if err := s.St.SaveConfig(n); err != nil {
 		s.Eng.SetConfig(s.cfg)
-		return fmt.Errorf("enregistrement impossible : %w", err)
+		return fmt.Errorf(tr.T("enregistrement impossible : %w"), err)
 	}
 	s.cfg = n
+	tr.Apply(n.Settings.Language)
 	s.ver++
 	go s.Changed()
 	return nil
@@ -136,6 +140,12 @@ func (s *Server) SetPaused(p bool) error {
 }
 
 func (s *Server) Settings() core.Settings { s.mu.Lock(); defer s.mu.Unlock(); return s.cfg.Settings }
+
+func jsonError(w http.ResponseWriter, msg string, code int) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
 
 func fail400(w http.ResponseWriter, err error) {
 	w.Header().Set("Content-Type", "application/json")
@@ -184,12 +194,18 @@ func (s *Server) Handler(local bool) http.Handler {
 	files := http.FileServerFS(web)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
+		if r.URL.Path == "/" { // la page naît dans la bonne langue
+			b, _ := fs.ReadFile(web, "index.html")
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Write(bytes.Replace(b, []byte(`lang="fr"`), []byte(`lang="`+tr.Lang()+`"`), 1))
+			return
+		}
 		files.ServeHTTP(w, r)
 	})
 	if local {
 		mux.HandleFunc("GET /auth", func(w http.ResponseWriter, r *http.Request) {
 			if subtle.ConstantTimeCompare([]byte(r.FormValue("t")), []byte(s.Token)) != 1 {
-				http.Error(w, "Jeton invalide. Ouvrez Vanne depuis son icône.", 403)
+				http.Error(w, tr.T("Jeton invalide. Ouvrez Vanne depuis son icône."), 403)
 				return
 			}
 			s.newSession(w, "local", admin, true)
@@ -206,15 +222,15 @@ func (s *Server) Handler(local bool) http.Handler {
 		mux.HandleFunc(pat, func(w http.ResponseWriter, r *http.Request) {
 			x, ok := s.who(r, local)
 			if !ok {
-				http.Error(w, `{"error":"Session expirée"}`, 401)
+				jsonError(w, tr.T("Session expirée"), 401)
 				return
 			}
 			if role == admin && x.role != admin {
-				http.Error(w, `{"error":"Votre compte permet seulement de consulter."}`, 403)
+				jsonError(w, tr.T("Votre compte permet seulement de consulter."), 403)
 				return
 			}
 			if r.Method != "GET" && r.Header.Get("X-Vanne") == "" {
-				http.Error(w, `{"error":"Requête refusée"}`, 403)
+				jsonError(w, tr.T("Requête refusée"), 403)
 				return
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
@@ -271,7 +287,7 @@ func (s *Server) Handler(local bool) http.Handler {
 		from, e1 := strconv.ParseInt(r.FormValue("from"), 10, 64)
 		to, e2 := strconv.ParseInt(r.FormValue("to"), 10, 64)
 		if e1 != nil || e2 != nil || to <= from {
-			return errors.New("période invalide")
+			return errors.New(tr.T("période invalide"))
 		}
 		s.Eng.Flush()
 		v, err := s.St.Stats(time.Unix(from, 0), time.Unix(to, 0), r.FormValue("app"), r.FormValue("zone"))
@@ -355,7 +371,7 @@ func (s *Server) Handler(local bool) http.Handler {
 					continue
 				}
 				if x.OnQuota != "" && gone[x.OnQuota] {
-					return errors.New("la règle « " + x.Name + " » dépend de ce quota : modifiez-la ou supprimez-la d'abord")
+					return fmt.Errorf(tr.T("la règle « %s » dépend de ce quota : modifiez-la ou supprimez-la d'abord"), x.Name)
 				}
 				keep = append(keep, x)
 			}
@@ -384,7 +400,7 @@ func (s *Server) Handler(local bool) http.Handler {
 		}
 		for _, x := range b.Rules {
 			if x == nil || x.ID == "" {
-				return errors.New("règle sans identifiant")
+				return errors.New(tr.T("règle sans identifiant"))
 			}
 			if err := x.Validate(); err != nil {
 				return err
@@ -471,7 +487,7 @@ func (s *Server) Handler(local bool) http.Handler {
 		return ok(w, s.update(func(c *core.Config) error {
 			for _, x := range c.Rules {
 				if x.Target.Kind == "filter" && x.Target.ID == id {
-					return errors.New("ce filtre est utilisé par une règle : supprimez-la d'abord")
+					return errors.New(tr.T("ce filtre est utilisé par une règle : supprimez-la d'abord"))
 				}
 			}
 			keep := []*core.Filter{}
@@ -521,16 +537,19 @@ func (s *Server) Handler(local bool) http.Handler {
 			}
 			n := c.Settings
 			if !x.local && (n.Remote != o.Remote || n.RemotePort != o.RemotePort) {
-				return errors.New("l'accès à distance se règle depuis le PC lui-même")
+				return errors.New(tr.T("l'accès à distance se règle depuis le PC lui-même"))
+			}
+			if n.Language != "" && n.Language != "fr" && n.Language != "en" {
+				return errors.New(tr.T("langue inconnue"))
 			}
 			if n.RemotePort < 1024 || n.RemotePort > 65535 {
-				return errors.New("le port doit être compris entre 1024 et 65535")
+				return errors.New(tr.T("le port doit être compris entre 1024 et 65535"))
 			}
 			if n.Remote && len(c.Users) == 0 {
-				return errors.New("créez d'abord un compte pour l'accès à distance")
+				return errors.New(tr.T("créez d'abord un compte pour l'accès à distance"))
 			}
 			if n.AskTimeout < 5 || n.AskTimeout > 120 {
-				return errors.New("le délai de réponse doit être compris entre 5 et 120 secondes")
+				return errors.New(tr.T("le délai de réponse doit être compris entre 5 et 120 secondes"))
 			}
 			return nil
 		})
@@ -549,11 +568,11 @@ func (s *Server) Handler(local bool) http.Handler {
 			return err
 		}
 		if !x.local {
-			return errors.New("les comptes se gèrent depuis le PC lui-même")
+			return errors.New(tr.T("les comptes se gèrent depuis le PC lui-même"))
 		}
 		b.Name = strings.TrimSpace(b.Name)
 		if !b.Delete && (b.Name == "" || len(b.Password) < 8 || b.Role != admin && b.Role != viewer) {
-			return errors.New("il faut un nom et un mot de passe d'au moins 8 caractères")
+			return errors.New(tr.T("il faut un nom et un mot de passe d'au moins 8 caractères"))
 		}
 		err := s.update(func(c *core.Config) error {
 			keep := []core.User{}
@@ -593,7 +612,7 @@ func (s *Server) Handler(local bool) http.Handler {
 		}
 		p, found := s.Eng.PendingByID(b.ID)
 		if !found {
-			return errors.New("cette demande a expiré")
+			return errors.New(tr.T("cette demande a expiré"))
 		}
 		if b.Scope == "always" || b.Scope == "host" {
 			act := "deny"
@@ -607,7 +626,7 @@ func (s *Server) Handler(local bool) http.Handler {
 					if p.Host != p.IP {
 						cond = core.Cond{Field: "domain", Value: p.Host}
 					}
-					f := &core.Filter{ID: core.NewID(), Name: p.Name + " vers " + p.Host, Match: "all", Conds: []core.Cond{{Field: "app", Value: p.App}, cond}}
+					f := &core.Filter{ID: core.NewID(), Name: fmt.Sprintf(tr.T("%s vers %s"), p.Name, p.Host), Match: "all", Conds: []core.Cond{{Field: "app", Value: p.App}, cond}}
 					c.Filters = append(c.Filters, f)
 					rule.Name, rule.Target = f.Name, core.Target{Kind: "filter", ID: f.ID}
 				}
@@ -629,11 +648,11 @@ func (s *Server) Handler(local bool) http.Handler {
 	h("POST /api/import", admin, func(w http.ResponseWriter, r *http.Request) error {
 		var n core.Config
 		if err := json.NewDecoder(r.Body).Decode(&n); err != nil {
-			return errors.New("ce fichier n'est pas un export de Vanne")
+			return errors.New(tr.T("ce fichier n'est pas un export de Vanne"))
 		}
 		for _, x := range n.Rules {
 			if x == nil || x.ID == "" {
-				return errors.New("règle sans identifiant dans le fichier")
+				return errors.New(tr.T("règle sans identifiant dans le fichier"))
 			}
 			if err := x.Validate(); err != nil {
 				return err
@@ -641,7 +660,7 @@ func (s *Server) Handler(local bool) http.Handler {
 		}
 		for _, x := range n.Filters {
 			if x == nil || x.ID == "" {
-				return errors.New("filtre sans identifiant dans le fichier")
+				return errors.New(tr.T("filtre sans identifiant dans le fichier"))
 			}
 			if err := x.Validate(); err != nil {
 				return err
@@ -663,7 +682,7 @@ func (s *Server) Handler(local bool) http.Handler {
 		if local { // barre la route au « DNS rebinding » depuis une page web
 			host, _, _ := net.SplitHostPort(r.Host)
 			if host != "127.0.0.1" {
-				http.Error(w, "hôte refusé", 403)
+				http.Error(w, tr.T("hôte refusé"), 403)
 				return
 			}
 		}
@@ -683,7 +702,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	users := s.cfg.Users
 	if time.Now().Before(f.until) {
 		s.mu.Unlock()
-		http.Error(w, `{"error":"Trop d'essais. Réessayez dans une minute."}`, 429)
+		jsonError(w, tr.T("Trop d'essais. Réessayez dans une minute."), 429)
 		return
 	}
 	f.n++ // compté avant la vérification, pour que des essais simultanés comptent aussi
@@ -702,7 +721,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	good = check(b.Password, h) && role != ""
 	if !good {
-		http.Error(w, `{"error":"Nom ou mot de passe incorrect."}`, 401)
+		jsonError(w, tr.T("Nom ou mot de passe incorrect."), 401)
 		return
 	}
 	s.mu.Lock()
@@ -715,7 +734,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 func (s *Server) events(w http.ResponseWriter, r *http.Request) error {
 	fl, ok := w.(http.Flusher)
 	if !ok {
-		return errors.New("flux non pris en charge")
+		return errors.New(tr.T("flux non pris en charge"))
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
@@ -744,7 +763,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) error {
 func whois(w http.ResponseWriter, r *http.Request) error {
 	a, err := netip.ParseAddr(r.FormValue("ip"))
 	if err != nil {
-		return errors.New("adresse invalide")
+		return errors.New(tr.T("adresse invalide"))
 	}
 	out := map[string]any{}
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
@@ -753,14 +772,14 @@ func whois(w http.ResponseWriter, r *http.Request) error {
 		out["reverse"] = strings.TrimSuffix(n[0], ".")
 	}
 	if a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsMulticast() || a.IsLoopback() {
-		out["name"] = "Réseau local"
+		out["name"] = tr.T("Réseau local")
 		send(w, out)
 		return nil
 	}
 	req, _ := http.NewRequestWithContext(ctx, "GET", "https://rdap.org/ip/"+a.String(), nil)
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return errors.New("annuaire RDAP injoignable")
+		return errors.New(tr.T("annuaire RDAP injoignable"))
 	}
 	defer res.Body.Close()
 	var d struct {
@@ -771,7 +790,7 @@ func whois(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 2<<20)).Decode(&d) != nil {
-		return errors.New("aucune fiche pour cette adresse")
+		return errors.New(tr.T("aucune fiche pour cette adresse"))
 	}
 	out["name"], out["country"], out["range"] = d.Name, d.Country, d.StartAddress+" – "+d.EndAddress
 	for _, e := range d.Entities {
@@ -812,7 +831,7 @@ func (s *Server) ApplyRemote() {
 		}
 	}
 	if err != nil {
-		s.remErr = "Accès à distance : " + err.Error()
+		s.remErr = fmt.Sprintf(tr.T("Accès à distance : %v"), err)
 	}
 }
 

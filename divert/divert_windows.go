@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/windows"
 	"vanne/core"
+	"vanne/tr"
 )
 
 //go:embed bin/WinDivert.dll
@@ -72,13 +73,13 @@ func Load(dir string) (*Driver, error) {
 		have, err := os.ReadFile(p)
 		if err != nil || sha256.Sum256(have) != sha256.Sum256(want) {
 			if err := os.WriteFile(p, want, 0o644); err != nil {
-				return nil, fmt.Errorf("copie de %s impossible : %w", name, err)
+				return nil, fmt.Errorf(tr.T("copie de %s impossible : %w"), name, err)
 			}
 		}
 	}
 	dll, err := windows.LoadDLL(filepath.Join(dir, "WinDivert.dll"))
 	if err != nil {
-		return nil, fmt.Errorf("WinDivert.dll refuse de se charger : %w", err)
+		return nil, fmt.Errorf(tr.T("WinDivert.dll refuse de se charger : %w"), err)
 	}
 	d := &Driver{stop: make(chan struct{}), done: make(chan struct{}),
 		kick: make(chan struct{}, 1), guardsDone: make(chan struct{})}
@@ -96,22 +97,22 @@ func explain(err error) error {
 	if errors.As(err, &no) {
 		switch no {
 		case 5:
-			return errors.New("Vanne doit être lancé en tant qu'administrateur")
+			return errors.New(tr.T("Vanne doit être lancé en tant qu'administrateur"))
 		case 2:
-			return errors.New("fichier du pilote introuvable : votre antivirus l'a peut-être mis en quarantaine")
+			return errors.New(tr.T("fichier du pilote introuvable : votre antivirus l'a peut-être mis en quarantaine"))
 		case 577:
-			return errors.New("Windows refuse la signature du pilote WinDivert")
+			return errors.New(tr.T("Windows refuse la signature du pilote WinDivert"))
 		case 654:
-			return errors.New("une autre version de WinDivert est déjà chargée : fermez le logiciel qui l'utilise ou redémarrez le PC")
+			return errors.New(tr.T("une autre version de WinDivert est déjà chargée : fermez le logiciel qui l'utilise ou redémarrez le PC"))
 		case 1275:
-			return errors.New("le pilote WinDivert est bloqué par un logiciel de sécurité ou un anti-triche")
+			return errors.New(tr.T("le pilote WinDivert est bloqué par un logiciel de sécurité ou un anti-triche"))
 		case 1058, 1060:
-			return errors.New("le service du pilote WinDivert ne peut pas démarrer : redémarrez le PC")
+			return errors.New(tr.T("le service du pilote WinDivert ne peut pas démarrer : redémarrez le PC"))
 		case 1753:
-			return errors.New("le service Windows « Moteur de filtrage de base » (BFE) est arrêté")
+			return errors.New(tr.T("le service Windows « Moteur de filtrage de base » (BFE) est arrêté"))
 		}
 	}
-	return fmt.Errorf("ouverture du pilote impossible : %w", err)
+	return fmt.Errorf(tr.T("ouverture du pilote impossible : %w"), err)
 }
 
 func (d *Driver) handle(filter string, layer int, flags uint64) (uintptr, error) {

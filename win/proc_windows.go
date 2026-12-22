@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/sys/windows"
 	"vanne/core"
+	"vanne/tr"
 )
 
 var (
@@ -111,7 +112,7 @@ func (r *Resolver) Owner(proto uint8, local, remote netip.AddrPort) (uint32, boo
 
 func (r *Resolver) Proc(pid uint32) core.ProcInfo {
 	if pid == 0 || pid == 4 {
-		return core.ProcInfo{Name: "Système Windows", Path: "System", User: `NT AUTHORITY\SYSTEM`}
+		return core.ProcInfo{Name: tr.T("Système Windows"), Path: "System", User: `NT AUTHORITY\SYSTEM`}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -120,7 +121,7 @@ func (r *Resolver) Proc(pid uint32) core.ProcInfo {
 		if c, ok := r.procs[pid]; ok { // déjà terminé, mais on l'a connu
 			return c.info
 		}
-		return core.ProcInfo{Name: fmt.Sprintf("Processus %d", pid)}
+		return core.ProcInfo{Name: fmt.Sprintf(tr.T("Processus %d"), pid)}
 	}
 	defer windows.CloseHandle(h)
 	var ct, et, kt, ut windows.Filetime
@@ -149,7 +150,7 @@ func (r *Resolver) Proc(pid uint32) core.ProcInfo {
 		}
 	}
 	if in.Name == "" {
-		in.Name = fmt.Sprintf("Processus %d", pid)
+		in.Name = fmt.Sprintf(tr.T("Processus %d"), pid)
 	}
 	if len(r.procs) > 5000 {
 		r.procs = map[uint32]cached{}

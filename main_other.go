@@ -16,12 +16,17 @@ import (
 	"vanne/core"
 	"vanne/sim"
 	"vanne/store"
+	"vanne/tr"
 )
 
 func main() {
 	dir := os.Getenv("VANNE_DIR")
 	if dir == "" {
 		dir, _ = os.MkdirTemp("", "vanne")
+	}
+	if l := os.Getenv("VANNE_LANG"); l != "" {
+		tr.System = l
+		tr.Apply("")
 	}
 	st, err := store.Open(dir)
 	if err != nil {

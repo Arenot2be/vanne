@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"vanne/tr"
 )
 
 const (
@@ -80,6 +82,7 @@ type Settings struct {
 	Units         string `json:"units"` // bytes, bits
 	StatsDays     int    `json:"statsDays"`
 	LogDays       int    `json:"logDays"`
+	Language      string `json:"language"` // "" (celle de Windows), fr, en
 	Remote        bool   `json:"remote"`
 	RemotePort    int    `json:"remotePort"`
 }
@@ -96,7 +99,7 @@ func DefaultConfig() *Config {
 	return &Config{Rules: []*Rule{}, Users: []User{}, Tags: map[string][]string{},
 		Filters: []*Filter{
 			{ID: "internet", Name: "Internet", Match: "all", Conds: []Cond{{Field: "zone", Value: "internet"}}},
-			{ID: "lan", Name: "Réseau local", Match: "all", Conds: []Cond{{Field: "zone", Value: "lan"}}},
+			{ID: "lan", Name: tr.T("Réseau local"), Match: "all", Conds: []Cond{{Field: "zone", Value: "lan"}}},
 		},
 		Settings: Settings{DefaultAction: "allow", AskTimeout: 20, AskFallback: "allow", Units: "bytes",
 			StatsDays: 90, LogDays: 30, RemotePort: 47811}}
@@ -124,7 +127,7 @@ func hhmm(s string) (int, error) {
 
 func (r *Rule) Validate() error {
 	if !oneOf(r.Target.Kind, "all", "app", "filter", "tag") || r.Target.Kind != "all" && r.Target.ID == "" {
-		return errors.New("cible de règle invalide")
+		return errors.New(tr.T("cible de règle invalide"))
 	}
 	switch r.Kind {
 	case "limit":
@@ -132,30 +135,30 @@ func (r *Rule) Validate() error {
 			r.Scope = "shared"
 		}
 		if r.Rate < 100 || !oneOf(r.Dir, "down", "up", "both") || !oneOf(r.Scope, "shared", "app", "conn") {
-			return errors.New("limite invalide : le débit minimal est de 100 octets/s")
+			return errors.New(tr.T("limite invalide : le débit minimal est de 100 octets/s"))
 		}
 	case "priority":
 		if r.Level < 0 || r.Level > 4 {
-			return errors.New("niveau de priorité invalide")
+			return errors.New(tr.T("niveau de priorité invalide"))
 		}
 	case "block":
 		if !oneOf(r.Dir, "in", "out", "both") || !oneOf(r.Action, "allow", "deny", "ask") {
-			return errors.New("règle de pare-feu invalide")
+			return errors.New(tr.T("règle de pare-feu invalide"))
 		}
 	case "quota":
 		if r.Bytes <= 0 || !oneOf(r.Dir, "down", "up", "both") || !oneOf(r.Period, "hour", "day", "week", "month", "once") ||
 			!oneOf(r.OnReach, "notify", "block", "limit") || r.OnReach == "limit" && r.Rate < 100 {
-			return errors.New("quota invalide")
+			return errors.New(tr.T("quota invalide"))
 		}
 	default:
-		return errors.New("type de règle inconnu")
+		return errors.New(tr.T("type de règle inconnu"))
 	}
 	for _, s := range r.Schedule {
 		if _, err := hhmm(s.From); err != nil {
-			return errors.New("heure de début invalide")
+			return errors.New(tr.T("heure de début invalide"))
 		}
 		if _, err := hhmm(s.To); err != nil {
-			return errors.New("heure de fin invalide")
+			return errors.New(tr.T("heure de fin invalide"))
 		}
 	}
 	return nil
@@ -256,7 +259,7 @@ func compileCond(c Cond, tags map[string][]string) (matcher, error) {
 		}
 	}
 	if len(vals) == 0 {
-		return nil, fmt.Errorf("condition « %s » vide", c.Field)
+		return nil, fmt.Errorf(tr.T("condition « %s » vide"), c.Field)
 	}
 	any := func(f func(v string, fl *Flow) bool) matcher {
 		return func(fl *Flow) bool {
@@ -290,7 +293,7 @@ func compileCond(c Cond, tags map[string][]string) (matcher, error) {
 		ok := map[string][]string{"proto": {"tcp", "udp"}, "dir": {"in", "out"}, "zone": {"lan", "internet"}}[c.Field]
 		for _, v := range vals {
 			if !oneOf(v, ok...) {
-				return nil, fmt.Errorf("valeur « %s » invalide (attendu : %s)", v, strings.Join(ok, " ou "))
+				return nil, fmt.Errorf(tr.T("valeur « %s » invalide (attendu : %s)"), v, strings.Join(ok, tr.T(" ou ")))
 			}
 		}
 		field := c.Field
@@ -311,7 +314,7 @@ func compileCond(c Cond, tags map[string][]string) (matcher, error) {
 				x, e1 := netip.ParseAddr(strings.TrimSpace(a))
 				y, e2 := netip.ParseAddr(strings.TrimSpace(b))
 				if e1 != nil || e2 != nil {
-					return nil, fmt.Errorf("plage d'adresses « %s » invalide", v)
+					return nil, fmt.Errorf(tr.T("plage d'adresses « %s » invalide"), v)
 				}
 				rng = append(rng, [2]netip.Addr{x, y})
 			} else if p, err := netip.ParsePrefix(v); err == nil {
@@ -319,7 +322,7 @@ func compileCond(c Cond, tags map[string][]string) (matcher, error) {
 			} else if a, err := netip.ParseAddr(v); err == nil {
 				pre = append(pre, netip.PrefixFrom(a, a.BitLen()))
 			} else {
-				return nil, fmt.Errorf("adresse « %s » invalide", v)
+				return nil, fmt.Errorf(tr.T("adresse « %s » invalide"), v)
 			}
 		}
 		m = func(f *Flow) bool {
@@ -346,7 +349,7 @@ func compileCond(c Cond, tags map[string][]string) (matcher, error) {
 			x, e1 := strconv.ParseUint(strings.TrimSpace(a), 10, 32)
 			y, e2 := strconv.ParseUint(strings.TrimSpace(b), 10, 32)
 			if e1 != nil || e2 != nil {
-				return nil, fmt.Errorf("nombre « %s » invalide", v)
+				return nil, fmt.Errorf(tr.T("nombre « %s » invalide"), v)
 			}
 			rng = append(rng, [2]uint64{x, y})
 		}
@@ -366,7 +369,7 @@ func compileCond(c Cond, tags map[string][]string) (matcher, error) {
 			return false
 		}
 	default:
-		return nil, fmt.Errorf("champ « %s » inconnu", c.Field)
+		return nil, fmt.Errorf(tr.T("champ « %s » inconnu"), c.Field)
 	}
 	if c.Not {
 		in := m
@@ -386,7 +389,7 @@ func hasTag(tags map[string][]string, app, tag string) bool {
 
 func (f *Filter) compile(tags map[string][]string) (matcher, error) {
 	if len(f.Conds) == 0 {
-		return nil, errors.New("un filtre doit avoir au moins une condition")
+		return nil, errors.New(tr.T("un filtre doit avoir au moins une condition"))
 	}
 	var ms []matcher
 	for _, c := range f.Conds {
@@ -409,7 +412,7 @@ func (f *Filter) compile(tags map[string][]string) (matcher, error) {
 
 func (f *Filter) Validate() error {
 	if strings.TrimSpace(f.Name) == "" {
-		return errors.New("donnez un nom au filtre")
+		return errors.New(tr.T("donnez un nom au filtre"))
 	}
 	_, err := f.compile(nil)
 	return err

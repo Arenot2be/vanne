@@ -27,6 +27,7 @@ import (
 	"vanne/core"
 	"vanne/divert"
 	"vanne/store"
+	"vanne/tr"
 	"vanne/win"
 )
 
@@ -37,13 +38,19 @@ func main() {
 	if len(os.Args) > 1 {
 		arg = os.Args[1]
 	}
+	tr.System = win.Language()
+	tr.Apply("")
 	switch arg {
 	case "--fenetre":
-		window(os.Args[2], len(os.Args) > 3)
-	case "--desinstaller":
-		if win.Confirm("Vanne", "Retirer Vanne de ce PC (démarrage automatique, copie installée et pilote) ?\n\nQuittez d'abord Vanne depuis son icône près de l'horloge.") {
-			win.Uninstall(win.Confirm("Vanne", "Effacer aussi vos règles et vos statistiques ?"))
-			win.Message("Vanne", "Vanne a été retiré. Les fichiers encore utilisés partiront au prochain redémarrage.")
+		title := ""
+		if len(os.Args) > 3 {
+			title = os.Args[3]
+		}
+		window(os.Args[2], title)
+	case "--desinstaller", "--uninstall":
+		if win.Confirm("Vanne", tr.T("Retirer Vanne de ce PC (démarrage automatique, copie installée et pilote) ?\n\nQuittez d'abord Vanne depuis son icône près de l'horloge.")) {
+			win.Uninstall(win.Confirm("Vanne", tr.T("Effacer aussi vos règles et vos statistiques ?")))
+			win.Message("Vanne", tr.T("Vanne a été retiré. Les fichiers encore utilisés partiront au prochain redémarrage."))
 		}
 	default:
 		agent(arg == "--discret")
@@ -51,7 +58,7 @@ func main() {
 }
 
 func die(text string) {
-	win.Message("Vanne ne peut pas démarrer", text)
+	win.Message(tr.T("Vanne ne peut pas démarrer"), text)
 	os.Exit(1)
 }
 
@@ -63,7 +70,7 @@ type running struct {
 func agent(quiet bool) {
 	dir, err := win.SecureDir()
 	if err != nil {
-		die("Le dossier de données ne peut pas être préparé : " + err.Error())
+		die(fmt.Sprintf(tr.T("Le dossier de données ne peut pas être préparé : %v"), err))
 	}
 	state := filepath.Join(dir, "session.json")
 	name, _ := windows.UTF16PtrFromString(`Global\VanneAgent`)
@@ -73,7 +80,7 @@ func agent(quiet bool) {
 			openWindow(r.URL, false).Wait()
 			return
 		}
-		die("Vanne tourne déjà.")
+		die(tr.T("Vanne tourne déjà."))
 	}
 	if f, err := os.OpenFile(filepath.Join(dir, "vanne.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil {
 		log.SetOutput(f)
@@ -81,12 +88,12 @@ func agent(quiet bool) {
 	}
 	st, err := store.Open(dir)
 	if err != nil {
-		die("La base de statistiques ne s'ouvre pas : " + err.Error())
+		die(fmt.Sprintf(tr.T("La base de statistiques ne s'ouvre pas : %v"), err))
 	}
 	eng := core.New(win.NewResolver(), st)
 	srv, err := api.New(eng, st, dir)
 	if err != nil {
-		die("Réglages invalides : " + err.Error())
+		die(fmt.Sprintf(tr.T("Réglages invalides : %v"), err))
 	}
 	srv.Icon, srv.Autostart = win.Icon, win.Autostart
 	host, _ := os.Hostname()
@@ -94,7 +101,7 @@ func agent(quiet bool) {
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		die("Aucun port local disponible : " + err.Error())
+		die(fmt.Sprintf(tr.T("Aucun port local disponible : %v"), err))
 	}
 	go (&http.Server{Handler: srv.Handler(true), ReadHeaderTimeout: 10 * time.Second}).Serve(ln)
 	base := fmt.Sprintf("http://%s/auth?t=%s", ln.Addr(), srv.Token)
@@ -140,10 +147,10 @@ func agent(quiet bool) {
 	tray.Menu = func() []win.MenuItem {
 		p := srv.Settings().Paused
 		return []win.MenuItem{
-			{Label: "Ouvrir Vanne", Do: func() { show(&main_, false) }},
-			{Label: "Suspendre toutes les règles", Checked: p, Do: func() { srv.SetPaused(!p) }},
+			{Label: tr.T("Ouvrir Vanne"), Do: func() { show(&main_, false) }},
+			{Label: tr.T("Suspendre toutes les règles"), Checked: p, Do: func() { srv.SetPaused(!p) }},
 			{},
-			{Label: "Quitter", Do: tray.Quit},
+			{Label: tr.T("Quitter"), Do: tray.Quit},
 		}
 	}
 	if !quiet {
@@ -172,7 +179,7 @@ func openWindow(u string, ask bool) *exec.Cmd {
 	args := []string{"--fenetre", u}
 	if ask {
 		args[1] += "&ask=1"
-		args = append(args, "demande")
+		args = append(args, tr.T("Vanne : demande de connexion"))
 	}
 	c := exec.Command(self, args...)
 	if err := c.Start(); err != nil {
@@ -182,14 +189,15 @@ func openWindow(u string, ask bool) *exec.Cmd {
 }
 
 // window affiche l'interface dans une fenêtre WebView2 ; sans WebView2, dans le navigateur.
-func window(u string, ask bool) {
+func window(u, askTitle string) {
+	ask := askTitle != ""
 	if p, err := url.Parse(u); err != nil || !strings.HasPrefix(p.Host, "127.0.0.1:") {
 		return
 	}
 	runtime.LockOSThread()
 	o := webview2.WindowOptions{Title: "Vanne", Width: 1240, Height: 800, Center: true, IconId: 1}
 	if ask {
-		o.Title, o.Width, o.Height = "Vanne : demande de connexion", 520, 470
+		o.Title, o.Width, o.Height = askTitle, 520, 470
 	}
 	data := filepath.Join(os.Getenv("LOCALAPPDATA"), "Vanne", "WebView")
 	w := webview2.NewWithOptions(webview2.WebViewOptions{AutoFocus: true, DataPath: data, WindowOptions: o})

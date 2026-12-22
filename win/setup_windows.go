@@ -14,6 +14,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/windows"
+
+	"vanne/tr"
 )
 
 const taskName = "Vanne"
@@ -27,7 +29,7 @@ func SecureDir() (string, error) {
 
 func secure(dir string) error {
 	if fi, err := os.Lstat(dir); err == nil && (!fi.IsDir() || fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0) {
-		return fmt.Errorf("%s n'est pas un dossier normal", dir)
+		return fmt.Errorf(tr.T("%s n'est pas un dossier normal"), dir)
 	}
 	sd, err := windows.SecurityDescriptorFromString("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
 	if err != nil {
@@ -84,7 +86,7 @@ func Autostart(set *bool) (bool, error) {
 			return false, nil
 		}
 		if err := run("schtasks.exe", "/delete", "/f", "/tn", taskName); err != nil {
-			return true, errors.New("la tâche planifiée n'a pas pu être supprimée")
+			return true, errors.New(tr.T("la tâche planifiée n'a pas pu être supprimée"))
 		}
 		return false, nil
 	}
@@ -98,7 +100,7 @@ func Autostart(set *bool) (bool, error) {
 			return false, err
 		}
 		if err := copyFile(self, dst); err != nil {
-			return false, fmt.Errorf("copie dans Program Files impossible : %w", err)
+			return false, fmt.Errorf(tr.T("copie dans Program Files impossible : %w"), err)
 		}
 	}
 	u, err := windows.GetCurrentProcessToken().GetTokenUser()
@@ -128,7 +130,7 @@ func Autostart(set *bool) (bool, error) {
 	}
 	defer os.Remove(f)
 	if err := run("schtasks.exe", "/create", "/f", "/tn", taskName, "/xml", f); err != nil {
-		return false, errors.New("Windows a refusé la création de la tâche planifiée")
+		return false, errors.New(tr.T("Windows a refusé la création de la tâche planifiée"))
 	}
 	return true, nil
 }
@@ -185,4 +187,13 @@ func Confirm(title, text string) bool {
 	x, _ := windows.UTF16PtrFromString(text)
 	r, _ := windows.MessageBox(0, x, t, windows.MB_YESNO|windows.MB_ICONQUESTION|windows.MB_SETFOREGROUND)
 	return r == 6
+}
+
+// Language donne la langue d'affichage de Windows : fr si c'est le français, en sinon.
+func Language() string {
+	l, err := windows.GetUserPreferredUILanguages(windows.MUI_LANGUAGE_NAME)
+	if err == nil && len(l) > 0 && strings.HasPrefix(strings.ToLower(l[0]), "fr") {
+		return "fr"
+	}
+	return "en"
 }

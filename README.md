@@ -1,8 +1,10 @@
 # Vanne
 
+**Français** | [English](README.en.md)
+
 Contrôle du trafic réseau par application, pour Windows 10 et 11 (64 bits). Gratuit et libre.
 
-*Per-application network traffic control for Windows 10 and 11: live monitoring, speed limits, priorities, firewall, quotas and statistics. The interface is in French.*
+*Per-application network traffic control for Windows 10 and 11: live monitoring, speed limits, priorities, firewall, quotas and statistics. Available in English and French: see [README.en.md](README.en.md).*
 
 ![Page Activité, avec un trafic de démonstration](docs/apercu.png)
 
@@ -13,6 +15,7 @@ Contrôle du trafic réseau par application, pour Windows 10 et 11 (64 bits). Gr
 - **Horaires**, étiquettes et filtres pour préciser quand et à quoi s'applique une règle
 - **Statistiques** et journal des connexions
 - **Accès à distance** protégé par mot de passe, désactivé au départ
+- Interface en **français et en anglais**, selon la langue de Windows ou votre choix dans Réglages
 
 ## Installer
 

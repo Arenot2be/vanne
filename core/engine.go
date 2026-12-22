@@ -5,13 +5,15 @@
 package core
 
 import (
-	"errors"
+	"fmt"
 	"net/netip"
 	"path"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"vanne/tr"
 )
 
 type App struct {
@@ -290,7 +292,7 @@ func (e *Engine) SetConfig(c *Config) error {
 	for _, f := range c.Filters {
 		m, err := f.compile(c.Tags)
 		if err != nil {
-			return errors.New("filtre « " + f.Name + " » : " + err.Error())
+			return fmt.Errorf(tr.T("filtre « %s » : %w"), f.Name, err)
 		}
 		filters[f.ID] = m
 	}
@@ -451,8 +453,6 @@ func (e *Engine) appOf(pid uint32) (*App, ProcInfo) {
 	return a, pi
 }
 
-var unknown = &App{Key: "?", Name: "Processus inconnu"}
-
 func (e *Engine) identify(f *Flow, now time.Time) {
 	pid, ok := e.exact[f.Key]
 	if !ok {
@@ -469,8 +469,7 @@ func (e *Engine) identify(f *Flow, now time.Time) {
 	f.nextTry = now.Add(time.Duration(f.tries) * 100 * time.Millisecond)
 	if f.App == nil {
 		if e.apps["?"] == nil {
-			c := *unknown
-			e.apps["?"] = &c
+			e.apps["?"] = &App{Key: "?", Name: tr.T("Processus inconnu")}
 		}
 		f.App = e.apps["?"]
 	}
@@ -513,9 +512,9 @@ func (e *Engine) evaluate(f *Flow) {
 		case "block":
 			if verdict < 0 && (r.Dir == "both" || (r.Dir == "in") == f.Incoming) {
 				verdict = map[string]int{"allow": vAllow, "deny": vDeny, "ask": vAsk}[r.Action]
-				why = "Règle"
+				why = tr.T("Règle")
 				if r.Rule.Name != "" {
-					why += " « " + r.Rule.Name + " »"
+					why = fmt.Sprintf(tr.T("Règle « %s »"), r.Rule.Name)
 				}
 			}
 		case "quota":
@@ -526,7 +525,7 @@ func (e *Engine) evaluate(f *Flow) {
 				f.quotas[Up] = append(f.quotas[Up], r)
 			}
 			if r.reached && r.OnReach == "block" {
-				quotaBlock = "Quota « " + r.Rule.Name + " » atteint"
+				quotaBlock = fmt.Sprintf(tr.T("Quota « %s » atteint"), r.Rule.Name)
 			} else if r.reached && r.OnReach == "limit" {
 				add(r, r.limiterFor(f))
 			}
@@ -537,7 +536,7 @@ func (e *Engine) evaluate(f *Flow) {
 		if !f.App.essential && f.Zone == "internet" && (!f.Incoming || e.set.AskIncoming || e.set.DefaultAction == "deny") {
 			switch e.set.DefaultAction {
 			case "deny":
-				verdict, why = vDeny, "Action par défaut"
+				verdict, why = vDeny, tr.T("Action par défaut")
 			case "ask":
 				verdict = vAsk
 			}
@@ -545,9 +544,9 @@ func (e *Engine) evaluate(f *Flow) {
 	}
 	if verdict == vAsk {
 		if s, ok := e.sessions[f.App.Key]; ok {
-			verdict, why = s, "Réponse pour cette session"
+			verdict, why = s, tr.T("Réponse pour cette session")
 		} else if f.override >= 0 {
-			verdict, why = f.override, "Réponse ponctuelle"
+			verdict, why = f.override, tr.T("Réponse ponctuelle")
 		}
 	}
 	if quotaBlock != "" {
@@ -853,7 +852,7 @@ func (e *Engine) tick(now time.Time) {
 		e.Answer(id, fallback, false)
 	}
 	for _, n := range notes {
-		e.Notify("Quota atteint", n)
+		e.Notify(tr.T("Quota atteint"), n)
 	}
 }
 
