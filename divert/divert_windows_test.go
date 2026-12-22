@@ -31,7 +31,7 @@ func TestRealFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, _ := d.open.Dll.FindProc("WinDivertHelperCompileFilter")
-	for f, l := range map[string]uintptr{"!loopback and (tcp or udp)": layerNetwork, "tcp or udp": layerSocket} {
+	for f, l := range map[string]uintptr{guardFilter(1234): layerSocket, "!loopback and (tcp or udp)": layerNetwork, "tcp or udp": layerSocket} {
 		p, _ := windows.BytePtrFromString(f)
 		var msg *byte
 		var pos uint32

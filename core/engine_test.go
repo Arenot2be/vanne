@@ -510,3 +510,61 @@ func BenchmarkHandle(b *testing.B) {
 		e.Handle(p, false, time.Now())
 	}
 }
+
+func TestImmediateRefusal(t *testing.T) {
+	deny := func(k, id, dir string) *Rule {
+		return &Rule{ID: NewID(), Kind: "block", Target: Target{Kind: k, ID: id}, Dir: dir, Action: "deny"}
+	}
+	with := func(r *Rule, act string) *Rule { r.Action = act; return r }
+	steam := `c:\steam.exe`
+	for _, c := range []struct {
+		name string
+		rs   []*Rule
+		want bool
+	}{
+		{"application bloquée", []*Rule{deny("app", steam, "both")}, true},
+		{"sortantes seulement", []*Rule{deny("app", steam, "out")}, true},
+		{"entrantes seulement", []*Rule{deny("app", steam, "in")}, false},
+		{"autre application", []*Rule{deny("app", `c:\jeu.exe`, "both")}, false},
+		{"tout bloqué", []*Rule{deny("all", "", "both")}, true},
+		{"étiquette", []*Rule{deny("tag", "jeux", "both")}, true},
+		{"filtre seul", []*Rule{deny("filter", "lan", "both")}, false},
+		{"exception avant", []*Rule{with(deny("filter", "lan", "both"), "allow"), deny("app", steam, "both")}, false},
+		{"question avant", []*Rule{with(deny("app", steam, "both"), "ask"), deny("all", "", "both")}, false},
+		{"autorisée avant tout bloqué", []*Rule{with(deny("app", steam, "both"), "allow"), deny("all", "", "both")}, false},
+		{"filtre bloquant avant", []*Rule{deny("filter", "lan", "both"), deny("app", steam, "both")}, true},
+	} {
+		s := &memSink{use: map[string]int64{}}
+		e := New(portRes{}, s)
+		cfg := cfgWith(c.rs...)
+		cfg.Tags = map[string][]string{steam: {"Jeux"}}
+		if err := e.SetConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+		kicked := 0
+		e.OnProc = func() { kicked++ }
+		l, r := netip.MustParseAddrPort("192.168.1.2:50000"), netip.MustParseAddrPort("8.8.8.8:443")
+		e.SocketOpen(TCP, l, r, 8002)
+		if _, got := e.BlockedPIDs()[8002]; got != c.want || (kicked == 1) != c.want {
+			t.Error(c.name, got, kicked)
+		}
+		if !c.want {
+			continue
+		}
+		for i := range 50 { // l'application insiste
+			e.Refused(TCP, netip.AddrPortFrom(l.Addr(), uint16(50000+i)), r, 8002)
+		}
+		if n := len(e.Snapshot().Flows); n != 1 {
+			t.Error(c.name, "connexions affichées", n)
+		}
+		e.Flush()
+		if len(s.logs) != 1 || !s.logs[0].Denied {
+			t.Error(c.name, "journal", s.logs)
+		}
+		cfg.Settings.Paused = true
+		e.SetConfig(cfg)
+		if len(e.BlockedPIDs()) != 0 {
+			t.Error(c.name, "bloque encore, règles suspendues")
+		}
+	}
+}

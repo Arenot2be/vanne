@@ -8,6 +8,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -104,11 +107,82 @@ func TestVraiPilote(t *testing.T) {
 		t.Error("la connexion ouverte devrait être coupée")
 	}
 	c.Close()
-	if r, err := client().Get(url); err == nil {
-		r.Body.Close()
+	dial := func(addr string) (time.Duration, error) {
+		t0 := time.Now()
+		c, err := net.DialTimeout("tcp", addr, 20*time.Second)
+		if c != nil {
+			c.Close()
+		}
+		return time.Since(t0), err
+	}
+	ips, err := net.LookupIP("dl.google.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Règle par filtre : refus par paquet, Windows insiste environ deux secondes.
+	el, err := dial(net.JoinHostPort(ips[0].String(), "443"))
+	t.Logf("règle par filtre : %v, %v", el, err)
+	if err == nil {
 		t.Error("connexion bloquée acceptée")
-	} else {
-		t.Log("refus : ", err)
+	}
+
+	// Règle par application : refus immédiat, sans toucher au trafic interne.
+	key := ""
+	for _, f := range e.Snapshot().Flows {
+		if f.PID == uint32(os.Getpid()) {
+			key = f.App
+		}
+	}
+	cfg.Rules = []*core.Rule{{ID: "a", Name: "test", Kind: "block", Enabled: true, Target: core.Target{Kind: "app", ID: key}, Dir: "both", Action: "deny"}}
+	e.SetConfig(cfg)
+	time.Sleep(500 * time.Millisecond)
+	el, err = dial("dl.google.com:443")
+	t.Logf("règle par application, %d adresses : %v, %v", len(ips), el, err)
+	if err == nil || el > time.Second {
+		t.Error("le refus devrait être immédiat")
+	}
+	seen := false
+	for _, f := range e.Snapshot().Flows {
+		seen = seen || f.State == 1 && f.Why == "Règle « test »"
+	}
+	if !seen {
+		t.Error("le refus immédiat n'apparaît pas dans l'interface")
+	}
+	for _, a := range []string{"127.0.0.1:0", "[::1]:0"} {
+		ln, err := net.Listen("tcp", a)
+		if err != nil {
+			t.Log("écoute locale : ", err)
+			continue
+		}
+		if _, err := dial(ln.Addr().String()); err != nil {
+			t.Error("trafic interne coupé : ", err)
+		}
+		ln.Close()
+	}
+
+	// Un autre programme : la garde doit suivre son lancement, puis disparaître avec lui.
+	self, _ := os.Executable()
+	other := filepath.Join(tmp(), "autre.exe")
+	b, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(other, b, 0o755)
+	cfg.Rules[0].Target.ID = strings.ToLower(other)
+	e.SetConfig(cfg)
+	cmd := exec.Command(other, "-test.run", "^TestEnfant$", "-test.v")
+	cmd.Env = append(os.Environ(), "VANNE_ENFANT="+net.JoinHostPort(ips[0].String(), "443"))
+	out, err := cmd.CombinedOutput()
+	t.Logf("autre programme :\n%s", out)
+	if err != nil {
+		t.Error("autre programme : ", err)
+	}
+	if _, err := dial("dl.google.com:443"); err != nil {
+		t.Error("application non visée bloquée : ", err)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if n := len(e.BlockedPIDs()); n != 0 {
+		t.Error("processus terminé encore suivi : ", n)
 	}
 
 	cfg.Rules = nil
@@ -128,5 +202,26 @@ func TestVraiPilote(t *testing.T) {
 		t.Error("réseau coupé après l'arrêt : ", err)
 	} else {
 		resp.Body.Close()
+	}
+}
+
+// TestEnfant est lancé par TestVraiPilote dans une copie du programme.
+func TestEnfant(t *testing.T) {
+	addr := os.Getenv("VANNE_ENFANT")
+	if addr == "" {
+		t.Skip("lancé par TestVraiPilote")
+	}
+	for i := range 3 {
+		t0 := time.Now()
+		c, err := net.DialTimeout("tcp", addr, 20*time.Second)
+		el := time.Since(t0)
+		t.Logf("essai %d : %v, %v", i+1, el, err)
+		if c != nil {
+			c.Close()
+			t.Error("connexion bloquée acceptée")
+		}
+		if i > 0 && el > time.Second {
+			t.Error("le refus devrait être immédiat")
+		}
 	}
 }

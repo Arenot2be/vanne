@@ -59,6 +59,10 @@ type Driver struct {
 	stop   chan struct{}
 	done   chan struct{}
 	events []uintptr
+
+	kick       chan struct{}
+	guardsDone chan struct{}
+	guarding   bool
 }
 
 // Load dépose les fichiers du pilote dans dir (réservé aux administrateurs) et charge la DLL.
@@ -76,7 +80,8 @@ func Load(dir string) (*Driver, error) {
 	if err != nil {
 		return nil, fmt.Errorf("WinDivert.dll refuse de se charger : %w", err)
 	}
-	d := &Driver{stop: make(chan struct{}), done: make(chan struct{})}
+	d := &Driver{stop: make(chan struct{}), done: make(chan struct{}),
+		kick: make(chan struct{}, 1), guardsDone: make(chan struct{})}
 	for n, p := range map[string]**windows.Proc{"WinDivertOpen": &d.open, "WinDivertRecvEx": &d.recvEx, "WinDivertSendEx": &d.sendEx,
 		"WinDivertShutdown": &d.shutdown, "WinDivertClose": &d.close, "WinDivertSetParam": &d.setParam} {
 		if *p, err = dll.FindProc(n); err != nil {
@@ -205,6 +210,12 @@ func (d *Driver) Send(ps []*core.Packet) {
 func (d *Driver) Start(e *core.Engine) error {
 	d.eng = e
 	e.Send = d.Send
+	e.OnProc = func() {
+		select {
+		case d.kick <- struct{}{}:
+		default:
+		}
+	}
 	sock, err := d.handle("tcp or udp", layerSocket, flagSniff|flagRecvOnly)
 	if err != nil {
 		return err
@@ -217,7 +228,12 @@ func (d *Driver) Start(e *core.Engine) error {
 	}
 	first := make(chan error, 1)
 	go d.netLoop(first)
-	return <-first
+	if err := <-first; err != nil {
+		return err
+	}
+	d.guarding = true
+	go d.guardLoop()
+	return nil
 }
 
 func addrOf(b []byte) netip.Addr { // 128 bits en ordre petit-boutiste
@@ -390,6 +406,12 @@ func (d *Driver) Stop() {
 	}
 	for _, h := range d.events {
 		d.shutdown.Call(h, 1)
+	}
+	if d.guarding {
+		select {
+		case <-d.guardsDone:
+		case <-time.After(3 * time.Second):
+		}
 	}
 	select {
 	case <-d.done:

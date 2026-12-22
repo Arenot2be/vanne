@@ -201,6 +201,7 @@ type Engine struct {
 	Send   func([]*Packet)
 	Notify func(title, text string)
 	OnAsk  func()
+	OnProc func() // un processus d'une application bloquée vient d'apparaître
 	res    Resolver
 	sink   Sink
 
@@ -209,6 +210,8 @@ type Engine struct {
 	apps     map[string]*App
 	exact    map[FlowKey]uint32
 	ports    map[portKey]uint32
+	pids     map[uint32]*App
+	refused  map[string]time.Time
 	names    names
 	rules    []*rt
 	set      Settings
@@ -239,7 +242,8 @@ func New(res Resolver, sink Sink) *Engine {
 	e := &Engine{res: res, sink: sink, flows: map[FlowKey]*Flow{}, apps: map[string]*App{}, exact: map[FlowKey]uint32{},
 		ports: map[portKey]uint32{}, names: names{map[netip.Addr]nameEntry{}}, sessions: map[string]int{},
 		wake: make(chan struct{}, 1), stop: make(chan struct{}), usage: map[UseKey][2]int64{},
-		Send: func([]*Packet) {}, Notify: func(string, string) {}, OnAsk: func() {}, ver: 1}
+		Send: func([]*Packet) {}, Notify: func(string, string) {}, OnAsk: func() {}, OnProc: func() {},
+		pids: map[uint32]*App{}, refused: map[string]time.Time{}, ver: 1}
 	e.lastTick, e.flushed = time.Now(), time.Now()
 	return e
 }
@@ -394,6 +398,12 @@ func (e *Engine) SetMode(sniffing bool, err string) {
 func (e *Engine) SocketOpen(proto uint8, local, remote netip.AddrPort, pid uint32) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if a, _ := e.appOf(pid); e.pids[pid] != a {
+		e.pids[pid] = a
+		if e.appBlocked(a) {
+			e.OnProc()
+		}
+	}
 	if remote.Port() != 0 {
 		e.exact[FlowKey{proto, local, remote}] = pid
 		if f := e.flows[FlowKey{proto, local, remote}]; f != nil && f.PID != pid {
@@ -419,6 +429,12 @@ func (e *Engine) SocketClose(proto uint8, local, remote netip.AddrPort, pid uint
 }
 
 func (e *Engine) attach(f *Flow, pid uint32) {
+	a, pi := e.appOf(pid)
+	f.PID, f.App, f.User, f.ver = pid, a, pi.User, 0
+	e.pids[pid] = a
+}
+
+func (e *Engine) appOf(pid uint32) (*App, ProcInfo) {
 	pi := e.res.Proc(pid)
 	key := strings.ToLower(pi.Path)
 	if key == "" {
@@ -432,7 +448,7 @@ func (e *Engine) attach(f *Flow, pid uint32) {
 		a = &App{Key: key, Name: pi.Name, Path: pi.Path, Service: pi.Service, essential: pi.Essential}
 		e.apps[key] = a
 	}
-	f.PID, f.App, f.User, f.ver = pid, a, pi.User, 0
+	return a, pi
 }
 
 var unknown = &App{Key: "?", Name: "Processus inconnu"}
@@ -811,6 +827,14 @@ func (e *Engine) tick(now time.Time) {
 		e.prio.peak[d] = max(e.prio.peak[d]*0.9999, e.total[d])
 	}
 	notes := e.refresh(now, false)
+	for k, t := range e.refused {
+		if now.Sub(t) > refusedEvery {
+			delete(e.refused, k)
+		}
+	}
+	if len(e.pids) > 5000 {
+		e.pids = map[uint32]*App{}
+	}
 	var expired []string
 	for _, p := range e.pending {
 		if now.After(p.Expire) {
