@@ -29,6 +29,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -341,19 +342,75 @@ func (s *Server) Handler(local bool) http.Handler {
 		}
 		return err
 	})
-	h("DELETE /api/rule/{id}", admin, func(w http.ResponseWriter, r *http.Request) error {
-		id := r.PathValue("id")
-		return ok(w, s.update(func(c *core.Config) error {
+	drop := func(ids ...string) error {
+		s.Eng.Flush() // enregistre l'état des quotas, au cas où la suppression serait annulée
+		return s.update(func(c *core.Config) error {
+			gone := map[string]bool{}
+			for _, id := range ids {
+				gone[id] = true
+			}
 			keep := []*core.Rule{}
 			for _, x := range c.Rules {
-				if x.ID != id {
-					if x.OnQuota == id {
-						return errors.New("la règle « " + x.Name + " » dépend de ce quota : modifiez-la d'abord")
-					}
-					keep = append(keep, x)
+				if gone[x.ID] {
+					continue
 				}
+				if x.OnQuota != "" && gone[x.OnQuota] {
+					return errors.New("la règle « " + x.Name + " » dépend de ce quota : modifiez-la ou supprimez-la d'abord")
+				}
+				keep = append(keep, x)
 			}
 			c.Rules = keep
+			return nil
+		})
+	}
+	h("DELETE /api/rule/{id}", admin, func(w http.ResponseWriter, r *http.Request) error {
+		return ok(w, drop(r.PathValue("id")))
+	})
+	h("POST /api/rules/delete", admin, func(w http.ResponseWriter, r *http.Request) error {
+		var ids []string
+		if err := json.NewDecoder(r.Body).Decode(&ids); err != nil {
+			return err
+		}
+		return ok(w, drop(ids...))
+	})
+	// Annulation d'une suppression : les règles reprennent leur place d'origine.
+	h("POST /api/rules/restore", admin, func(w http.ResponseWriter, r *http.Request) error {
+		var b struct {
+			Rules []*core.Rule
+			Order []string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+			return err
+		}
+		for _, x := range b.Rules {
+			if x == nil || x.ID == "" {
+				return errors.New("règle sans identifiant")
+			}
+			if err := x.Validate(); err != nil {
+				return err
+			}
+		}
+		return ok(w, s.update(func(c *core.Config) error {
+			rank, have := map[string]int{}, map[string]bool{}
+			for i, id := range b.Order {
+				rank[id] = i + 1
+			}
+			for _, x := range c.Rules {
+				have[x.ID] = true
+			}
+			for _, x := range b.Rules {
+				if !have[x.ID] {
+					have[x.ID] = true
+					c.Rules = append(c.Rules, x)
+				}
+			}
+			at := func(x *core.Rule) int { // une règle créée entre-temps va à la fin
+				if n := rank[x.ID]; n > 0 {
+					return n
+				}
+				return len(b.Order) + 1
+			}
+			sort.SliceStable(c.Rules, func(i, j int) bool { return at(c.Rules[i]) < at(c.Rules[j]) })
 			return nil
 		}))
 	})

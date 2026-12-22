@@ -25,11 +25,11 @@ async function api(method, url, body) {
   if (!r.ok) { const e = new Error(j.error || 'Erreur ' + r.status); e.status = r.status; throw e; }
   return j;
 }
-function toast(t) {
+function toast(t, label, act) {
   $('.toast')?.remove();
-  const n = el('div', { class: 'toast', role: 'status' }, t);
+  const n = el('div', { class: 'toast', role: 'status' }, t, act && el('button', { onclick: () => { n.remove(); act(); } }, label));
   document.body.append(n);
-  setTimeout(() => n.remove(), 4500);
+  setTimeout(() => n.remove(), act ? 10000 : 4500);
 }
 const tryDo = f => async (...a) => { try { return await f(...a); } catch (e) { toast(e.message); } };
 const nf = (v, d) => v.toLocaleString('fr-FR', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -131,6 +131,17 @@ async function tick(s) {
 // Recharge la page en cours après une modification, sans perdre la position.
 function refresh() { const y = page.scrollTop; if (view !== 'activity') { fill(page); VIEWS[view][1](); page.scrollTop = y; } }
 async function save(kind, o) { const r = await api('POST', '/api/' + kind, o); await loadConfig(); refresh(); live(); return r; }
+// Supprime des règles tout de suite, avec dix secondes pour changer d'avis.
+const removeRules = tryDo(async rules => {
+  const order = cfg.rules.map(r => r.id), reload = async () => { await loadConfig(); refresh(); live(); };
+  await api('POST', '/api/rules/delete', rules.map(r => r.id));
+  document.activeElement?.blur(); // sinon le panneau de l'application attend la fin de la saisie
+  await reload();
+  const many = rules.length > 1;
+  toast(many ? rules.length + ' règles supprimées.' : `Règle supprimée : ${rules[0].name || targetName(rules[0].target)}.`, 'Annuler', tryDo(async () => {
+    await api('POST', '/api/rules/restore', { rules, order }); await reload(); toast(many ? 'Règles rétablies.' : 'Règle rétablie.');
+  }));
+});
 async function remove(kind, id) { await api('DELETE', `/api/${kind}/${id}`); await loadConfig(); refresh(); live(); }
 
 // ---------- manomètre : trafic en direct ----------
@@ -326,7 +337,7 @@ function appInfo(n, a, fl) {
   const pair = (t, v) => v && el('div', {}, el('dt', {}, t), el('dd', {}, v));
   fill(n, el('h3', {}, a.name), el('dl', {}, pair('Emplacement', a.path), pair('Service', a.service), pair('Utilisateur', u.join(', ')), pair('Processus', p.join(', '))),
     el('div', {}, el('div', { class: 'tags' }, tags.map(t => el('span', { class: 'tag' }, t, canEdit() && el('button', { 'aria-label': 'Retirer ' + t, onclick: () => setTags(tags.filter(x => x !== t)) }, '×'))))), canEdit() && inp,
-    rules.length > 0 && el('div', {}, el('dt', { class: 'mute' }, 'Règles'), rules.map(r => el('div', {}, el('button', { class: 'link', onclick: () => ruleDialog(r) }, describe(r))))),
+    rules.length > 0 && el('div', {}, el('dt', { class: 'mute' }, 'Règles'), rules.map(r => el('div', {}, el('button', { class: 'link', onclick: () => ruleDialog(r) }, describe(r)))), canEdit() && el('button', { class: 'btn danger', style: 'margin-top:6px', onclick: () => removeRules(rules) }, rules.length > 1 ? `Supprimer ces ${rules.length} règles` : 'Supprimer cette règle')),
     canEdit() && el('div', { class: 'row' }, ['limit', 'quota', 'block'].map(k => el('button', { class: 'btn', onclick: () => ruleDialog({ kind: k, name: a.name, target: { kind: 'app', id: a.key } }) }, { limit: 'Limite programmée', quota: 'Quota', block: 'Règle de pare-feu' }[k]))));
 }
 function connDialog(id) {
@@ -415,12 +426,12 @@ function rulesPage() {
   const list = cfg.rules.filter(r => r.kind !== 'quota'), state = new Map();
   const move = tryDo(async (r, d) => { const ids = cfg.rules.map(x => x.id), i = ids.indexOf(r.id), o = ids.indexOf(list[list.indexOf(r) + d].id); ids.splice(i, 1); ids.splice(o, 0, r.id); await api('POST', '/api/order', ids); await loadConfig(); refresh(); });
   const def = el('select', { 'aria-label': 'Connexions sans règle', disabled: !canEdit(), onchange: e => setting({ defaultAction: e.target.value }) }, opt(ACTIONS, cfg.settings.defaultAction));
-  fill(page, el('div', { class: 'head' }, el('h2', {}, 'Règles'), el('span', { class: 'sp' }), el('span', { class: 'row' }, 'Connexions Internet sans règle', def), canEdit() && el('button', { class: 'btn main', onclick: () => ruleDialog({}) }, 'Nouvelle règle')),
+  fill(page, el('div', { class: 'head' }, el('h2', {}, 'Règles'), el('span', { class: 'sp' }), el('span', { class: 'row' }, 'Connexions Internet sans règle', def), canEdit() && list.length > 1 && el('button', { class: 'btn danger', onclick: () => dialog('Supprimer toutes les règles ?', [el('p', {}, `Les ${list.length} règles de cette page seront supprimées et cesseront d’agir aussitôt. Les quotas et les filtres restent en place.`)], () => removeRules(list), 'Tout supprimer') }, 'Tout supprimer'), canEdit() && el('button', { class: 'btn main', onclick: () => ruleDialog({}) }, 'Nouvelle règle')),
     !list.length ? el('div', { class: 'empty' }, el('p', {}, 'Aucune règle. Dans Activité, glissez la vanne d’une application pour la limiter, ou créez ici une règle avec horaire, filtre ou étiquette.')) :
     el('div', { class: 'scroll' }, el('table', {}, el('thead', {}, el('tr', {}, ['Active', 'Cible', 'Type', 'Effet', 'État', ''].map(t => el('th', {}, t)))), el('tbody', {}, list.map((r, i) => {
       const st = el('td'); state.set(r.id, st);
       return el('tr', { class: r.enabled ? '' : 'off' }, el('td', {}, el('input', { type: 'checkbox', checked: r.enabled, disabled: !canEdit(), 'aria-label': 'Activer ' + (r.name || ''), onchange: tryDo(e => save('rule', { ...r, enabled: e.target.checked })) })), el('td', {}, el('b', {}, targetName(r.target)), r.name && r.name !== targetName(r.target) ? el('div', { class: 'mute' }, r.name) : ''), el('td', {}, KIND[r.kind]), el('td', {}, canEdit() ? el('button', { class: 'link', onclick: () => ruleDialog(r) }, describe(r)) : describe(r)), st,
-        el('td', { class: 'r' }, canEdit() && [el('button', { class: 'btn', disabled: !i, 'aria-label': 'Monter', onclick: () => move(r, -1) }, '↑'), ' ', el('button', { class: 'btn', disabled: i === list.length - 1, 'aria-label': 'Descendre', onclick: () => move(r, 1) }, '↓')]));
+        el('td', { class: 'r' }, canEdit() && [el('button', { class: 'btn', disabled: !i, 'aria-label': 'Monter', onclick: () => move(r, -1) }, '↑'), ' ', el('button', { class: 'btn', disabled: i === list.length - 1, 'aria-label': 'Descendre', onclick: () => move(r, 1) }, '↓'), ' ', el('button', { class: 'btn danger', 'aria-label': 'Supprimer la règle ' + (r.name || targetName(r.target)), onclick: () => removeRules([r]) }, 'Supprimer')]));
     })))), list.length > 1 && el('p', { class: 'mute', style: 'margin-top:10px' }, 'Pour le pare-feu et les priorités, la première règle qui correspond l’emporte. Les limites se cumulent.'));
   live = () => { for (const v of snap?.rules || []) { const n = state.get(v.id); if (!n) continue; const r = cfg.rules.find(x => x.id === v.id), t = !r?.enabled ? 'désactivée' : v.active ? 'agit' : 'en attente'; if (n.dataset.t !== t) { n.dataset.t = t; fill(n, el('span', { class: 'pill' + (v.active ? ' on' : '') }, t)); } } };
   live();
@@ -454,7 +465,7 @@ function quotasPage() {
     !list.length && el('div', { class: 'empty' }, el('p', {}, 'Aucun quota. Un quota compte les données échangées et peut prévenir, ralentir ou bloquer une fois le volume atteint. Utile en partage de connexion mobile.')),
     list.map(r => {
       const bar = el('i'), txt = el('span', { class: 'num' }), n = el('div', { class: 'quota' }, el('div', {}, el('b', {}, r.name || targetName(r.target)), el('div', { class: 'mute' }, targetName(r.target) + ' : ' + describe(r) + (r.enabled ? '' : ' (désactivé)'))),
-        canEdit() && el('div', { class: 'row' }, el('button', { class: 'btn', onclick: tryDo(async () => { await api('POST', `/api/quota/${r.id}/reset`); toast('Compteur remis à zéro.'); }) }, 'Remettre à zéro'), el('button', { class: 'btn', onclick: () => ruleDialog(r) }, 'Modifier')), el('div', { class: 'bar' }, bar), txt);
+        canEdit() && el('div', { class: 'row' }, el('button', { class: 'btn', onclick: tryDo(async () => { await api('POST', `/api/quota/${r.id}/reset`); toast('Compteur remis à zéro.'); }) }, 'Remettre à zéro'), el('button', { class: 'btn', onclick: () => ruleDialog(r) }, 'Modifier'), el('button', { class: 'btn danger', 'aria-label': 'Supprimer le quota ' + (r.name || targetName(r.target)), onclick: () => removeRules([r]) }, 'Supprimer')), el('div', { class: 'bar' }, bar), txt);
       nodes.set(r.id, { n, bar, txt, r }); return n;
     }));
   live = () => { for (const v of snap?.rules || []) { const x = nodes.get(v.id); if (!x) continue; const p = v.used / x.r.bytes; x.bar.style.width = Math.min(100, p * 100) + '%'; x.n.classList.toggle('hit', v.reached); setText(x.txt, `${fmtBytes(v.used)} sur ${fmtBytes(x.r.bytes)} (${nf(p * 100, 0)} %)` + (v.reached ? ', atteint' : '')); } };
