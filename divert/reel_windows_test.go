@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -141,13 +142,31 @@ func TestVraiPilote(t *testing.T) {
 	if err == nil || el > time.Second {
 		t.Error("le refus devrait être immédiat")
 	}
-	seen := false
-	for _, f := range e.Snapshot().Flows {
-		seen = seen || f.State == 1 && f.Why == "Règle « test »"
+	// Chaque refus doit s'afficher. Le pilote l'annonce après coup : on laisse une seconde.
+	late, worst := 0, time.Duration(0)
+	for i := range 40 {
+		port := uint16(9000 + i)
+		if _, err := dial(net.JoinHostPort(ips[0].String(), strconv.Itoa(int(port)))); err == nil {
+			t.Error("connexion bloquée acceptée")
+		}
+		t0, seen := time.Now(), false
+		for n := 0; !seen && time.Since(t0) < time.Second; n++ {
+			for _, f := range e.Snapshot().Flows {
+				seen = seen || f.Port == port && f.State == 1 && f.Why == "Règle « test »"
+			}
+			if !seen {
+				if n == 0 {
+					late++
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+		worst = max(worst, time.Since(t0))
+		if !seen {
+			t.Error("refus jamais affiché, port ", port)
+		}
 	}
-	if !seen {
-		t.Error("le refus immédiat n'apparaît pas dans l'interface")
-	}
+	t.Logf("affichage de 40 refus : %d pas encore là au premier regard, %v au pire", late, worst)
 	for _, a := range []string{"127.0.0.1:0", "[::1]:0"} {
 		ln, err := net.Listen("tcp", a)
 		if err != nil {
