@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- À coller dans SignPath : Artifact configuration du projet « vanne ». Seul Vanne.exe est signé. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <directory path="Vanne">
+      <pe-file path="Vanne.exe" product-name="Vanne" product-version="${version}.0">
+        <authenticode-sign />
+      </pe-file>
+    </directory>
+  </zip-file>
+</artifact-configuration>

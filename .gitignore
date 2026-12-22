@@ -1,0 +1,6 @@
+*.exe
+*.syso
+*.zip
+divert/testdata/fake.dll
+core/testdata/fuzz/
+sortie/
