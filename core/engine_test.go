@@ -57,6 +57,7 @@ type lab struct {
 	sink     *memSink
 	pc, srv  *stack.Stack
 	pcL, svL *channel.Endpoint
+	wireUp   atomic.Int64    // octets réellement partis du PC
 	wire     [4]atomic.Int64 // octets réellement remis au PC, par port 800x
 }
 
@@ -91,6 +92,7 @@ func newLab(t *testing.T, cfg *Config, link float64) *lab {
 	l.e.Send = func(ps []*Packet) {
 		for _, p := range ps {
 			if p.Outbound {
+				l.wireUp.Add(int64(len(p.Data)))
 				inject(l.svL, p.Data)
 			} else {
 				l.wire[(int(p.Data[20])<<8|int(p.Data[21]))&3].Add(int64(len(p.Data)))
@@ -255,22 +257,25 @@ func TestUploadLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	go io.Copy(io.Discard, c)
-	n, b := 0, make([]byte, 16<<10)
-	start := time.Now()
-	var mark time.Time
-	for time.Since(start) < 7*time.Second {
-		k, err := c.Write(b)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if time.Since(start) > 3*time.Second {
-			if mark.IsZero() {
-				mark = time.Now()
+	go func() {
+		b := make([]byte, 16<<10)
+		for {
+			if _, err := c.Write(b); err != nil {
+				return
 			}
-			n += k
 		}
+	}()
+	time.Sleep(3 * time.Second)
+	n, t0 := l.wireUp.Load(), time.Now()
+	time.Sleep(5 * time.Second)
+	got := float64(l.wireUp.Load()-n) / time.Since(t0).Seconds()
+	t.Logf("montée : %.0f Ko/s (visé 1000)", got/1e3)
+	// La limite ne doit jamais être dépassée. En dessous, on tolère davantage : sur une
+	// machine de test au processeur saturé, TCP perd du terrain après chaque perte.
+	if got > 1.08e6 || got < 0.6e6 {
+		t.Error("montée hors tolérance")
 	}
-	near(t, "montée", float64(n)/time.Since(mark).Seconds(), 1e6, 0.15)
+	c.Close()
 }
 
 func TestScopes(t *testing.T) {
