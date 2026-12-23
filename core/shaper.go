@@ -17,11 +17,21 @@ type limiter struct {
 
 	nextDrop time.Time // perte anticipée, voir early
 	drops    float64
+
+	span   float64 // durée de trafic laissée en vol, voir steer
+	since  time.Time
+	low    time.Duration
+	sent   int
+	busy   bool
+	strict bool // priorités : aucune rafale, elle gênerait les classes au-dessus
 }
 
 const (
 	maxQueue   = time.Second
 	targetWait = 80 * time.Millisecond
+	steerWait  = 50 * time.Millisecond
+	steerEvery = 400 * time.Millisecond
+	firstSpan  = 0.2
 )
 
 // early provoque, dès que l'attente dépasse targetWait, des pertes isolées et de plus en plus
@@ -44,8 +54,57 @@ func (l *limiter) early(wait time.Duration, now time.Time) bool {
 	return true
 }
 
+// window donne la fenêtre TCP à annoncer pour que l'émetteur suive la limite de lui-même.
+// Si la file s'allonge soudain (plusieurs transferts démarrent ensemble), elle se referme
+// aussitôt, sans attendre le prochain réglage.
+func (l *limiter) window(now time.Time) float64 {
+	if l.span == 0 {
+		l.span = firstSpan
+	}
+	s := l.span
+	if w, top := l.next.Sub(now), 2*l.goal(); w > top {
+		s *= float64(top) / float64(w)
+	}
+	return l.rate*s + 3000
+}
+
+func (l *limiter) goal() time.Duration { return max(steerWait, 3*l.cost(1500)) }
+
+// steer règle cette fenêtre sur l'attente la plus courte observée : une file qui ne se vide
+// jamais retarde pour rien, une file qui se vide laisse perdre du débit (trajet long,
+// processeur saturé, qui rend les accusés de réception tardifs).
+func (l *limiter) steer(wait time.Duration, n int, now time.Time) {
+	if l.since.IsZero() || now.Sub(l.since) > 3*steerEvery {
+		l.since, l.low, l.sent, l.busy = now, wait, 0, false
+	}
+	l.low = min(l.low, max(wait, 0))
+	l.sent += n
+	dt := now.Sub(l.since)
+	if dt < steerEvery {
+		return
+	}
+	goal := l.goal()
+	if l.span == 0 {
+		l.span = firstSpan
+	}
+	use := float64(l.sent) / dt.Seconds() / l.rate
+	l.busy = use > 0.6
+	if l.low > goal {
+		l.span = max(0.02, l.span-(l.low-goal).Seconds()/2)
+	} else if l.low < goal/4 && use > 0.3 {
+		l.span = min(0.6, l.span*1.25)
+	}
+	l.since, l.low, l.sent = now, wait, 0
+}
+
+// burst est le retard rattrapable. Un trafic soutenu en a davantage : son silence vient
+// d'un processeur saturé plutôt que d'une vraie pause.
 func (l *limiter) burst() time.Duration {
-	return max(25*time.Millisecond, time.Duration(3000/l.rate*float64(time.Second)))
+	d := 25 * time.Millisecond
+	if l.busy && !l.strict {
+		d = 200 * time.Millisecond
+	}
+	return max(d, time.Duration(3000/l.rate*float64(time.Second)))
 }
 
 func (l *limiter) cost(n int) time.Duration {
@@ -64,7 +123,9 @@ func reserve(ls []*limiter, n int, now time.Time, soft bool) (at time.Time, ok b
 		if early := now.Add(-l.burst()); l.next.Before(early) {
 			l.next = early
 		}
-		if w := l.next.Sub(now); w > max(maxQueue, 8*l.cost(1500)) || !soft && l.early(w, now) {
+		w := l.next.Sub(now)
+		l.steer(w, n, now)
+		if w > max(maxQueue, 8*l.cost(1500)) || !soft && l.early(w, now) {
 			return at, false
 		}
 		if l.next.After(at) {
@@ -83,6 +144,8 @@ type queued struct {
 	at  time.Time
 	seq uint64
 	p   *Packet
+	f   *Flow
+	d   int
 }
 
 type pq []queued
@@ -104,9 +167,11 @@ func (q *pq) Pop() any {
 	return x
 }
 
-func (e *Engine) enqueue(p *Packet, at time.Time) {
+func (e *Engine) enqueue(p *Packet, f *Flow, d int, at time.Time) {
 	e.seq++
-	heap.Push(&e.queue, queued{at, e.seq, p})
+	f.waiting[d]++
+	f.lastOut[d] = at
+	heap.Push(&e.queue, queued{at, e.seq, p, f, d})
 	if e.queue[0].seq == e.seq {
 		select {
 		case e.wake <- struct{}{}:
@@ -122,8 +187,10 @@ func (e *Engine) releaseLoop() {
 		e.mu.Lock()
 		now := time.Now()
 		var out []*Packet
+		var qs []queued
 		for len(e.queue) > 0 && !e.queue[0].at.After(now) && len(out) < 200 {
-			out = append(out, heap.Pop(&e.queue).(queued).p)
+			q := heap.Pop(&e.queue).(queued)
+			qs, out = append(qs, q), append(out, q.p)
 		}
 		wait := time.Hour
 		if len(e.queue) > 0 {
@@ -132,6 +199,12 @@ func (e *Engine) releaseLoop() {
 		e.mu.Unlock()
 		if len(out) > 0 {
 			e.Send(out)
+			// Seulement maintenant : d'ici là, aucun paquet du même flux ne doit les doubler.
+			e.mu.Lock()
+			for _, q := range qs {
+				q.f.waiting[q.d]--
+			}
+			e.mu.Unlock()
 			continue
 		}
 		t.Reset(wait)
@@ -149,7 +222,9 @@ func (e *Engine) Drain() {
 	e.mu.Lock()
 	var out []*Packet
 	for len(e.queue) > 0 {
-		out = append(out, heap.Pop(&e.queue).(queued).p)
+		q := heap.Pop(&e.queue).(queued)
+		q.f.waiting[q.d]--
+		out = append(out, q.p)
 	}
 	e.mu.Unlock()
 	if len(out) > 0 {
@@ -180,7 +255,7 @@ func (p *prio) adjust(caps [2]int64, dt float64) {
 		reserved := 0.0
 		for c := 0; c < classes; c++ {
 			p.use[d][c] += (float64(p.bytes[d][c])/dt - p.use[d][c]) * 0.3
-			p.bytes[d][c] = 0
+			p.bytes[d][c], p.lim[d][c].strict = 0, true
 			if reserved > 0 && cp > 50e3 {
 				p.lim[d][c].rate = max(cp*0.05, cp*0.97-reserved)
 			} else {

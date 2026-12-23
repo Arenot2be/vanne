@@ -108,6 +108,8 @@ func agent(quiet bool) {
 	b, _ := json.Marshal(running{base, uint32(os.Getpid())})
 	os.WriteFile(state, b, 0o600)
 
+	// Tous les paquets passent par Vanne : un jeu qui occupe tout le processeur ne doit pas la retarder.
+	windows.SetPriorityClass(windows.CurrentProcess(), windows.HIGH_PRIORITY_CLASS)
 	drv, err := divert.Load(dir)
 	if err == nil {
 		err = drv.Start(eng)

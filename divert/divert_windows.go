@@ -61,6 +61,7 @@ type Driver struct {
 	done   chan struct{}
 	events []uintptr
 
+	refuse     chan *core.Packet
 	kick       chan struct{}
 	guardsDone chan struct{}
 	guarding   bool
@@ -82,7 +83,8 @@ func Load(dir string) (*Driver, error) {
 		return nil, fmt.Errorf(tr.T("WinDivert.dll refuse de se charger : %w"), err)
 	}
 	d := &Driver{stop: make(chan struct{}), done: make(chan struct{}),
-		kick: make(chan struct{}, 1), guardsDone: make(chan struct{})}
+		refuse: make(chan *core.Packet, 256),
+		kick:   make(chan struct{}, 1), guardsDone: make(chan struct{})}
 	for n, p := range map[string]**windows.Proc{"WinDivertOpen": &d.open, "WinDivertRecvEx": &d.recvEx, "WinDivertSendEx": &d.sendEx,
 		"WinDivertShutdown": &d.shutdown, "WinDivertClose": &d.close, "WinDivertSetParam": &d.setParam} {
 		if *p, err = dll.FindProc(n); err != nil {
@@ -185,6 +187,21 @@ func fixMeta(p *core.Packet, forged bool) {
 
 // Send réinjecte des paquets retenus ou fabriqués par le moteur.
 func (d *Driver) Send(ps []*core.Packet) {
+	rest := make([]*core.Packet, 0, len(ps))
+	for _, p := range ps {
+		if p.Refuses != nil {
+			select {
+			case d.refuse <- p:
+				continue
+			default: // débordé : le RST suffira
+			}
+		}
+		rest = append(rest, p)
+	}
+	d.inject(rest)
+}
+
+func (d *Driver) inject(ps []*core.Packet) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	if d.cur == 0 {
@@ -227,6 +244,7 @@ func (d *Driver) Start(e *core.Engine) error {
 		d.events = append(d.events, flow)
 		go d.eventLoop(flow)
 	}
+	go d.refuseLoop()
 	first := make(chan error, 1)
 	go d.netLoop(first)
 	if err := <-first; err != nil {

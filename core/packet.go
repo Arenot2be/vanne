@@ -26,6 +26,9 @@ type Packet struct {
 	Outbound bool
 	Resummed bool // contenu modifié, somme de contrôle TCP recalculée
 	Meta     [80]byte
+
+	// Refuses : ce RST répond à une demande de connexion locale (adresses locale, distante).
+	Refuses *[2]netip.AddrPort
 }
 
 func (p *Packet) clone() *Packet {
@@ -127,6 +130,10 @@ func fold(s uint32) uint16 {
 // makeRST fabrique la réponse RST qu'une application locale reçoit quand sa connexion est
 // refusée : elle échoue tout de suite au lieu d'attendre l'expiration du délai TCP.
 func makeRST(p *Packet, h ipHeader) *Packet {
+	var refuses *[2]netip.AddrPort
+	if p.Outbound && h.flags&(fSYN|fACK) == fSYN {
+		refuses = &[2]netip.AddrPort{h.src, h.dst}
+	}
 	seq, ack := uint32(0), h.seq+uint32(len(p.Data)-h.payload)
 	if h.flags&(fSYN|fFIN) != 0 {
 		ack++
@@ -164,7 +171,7 @@ func makeRST(p *Packet, h ipHeader) *Packet {
 		copy(b[16:], dst)
 		binary.BigEndian.PutUint16(b[10:], fold(sum16(b[:20], 0)))
 	}
-	return &Packet{Data: b, Outbound: false, Meta: p.Meta}
+	return &Packet{Data: b, Outbound: false, Meta: p.Meta, Refuses: refuses}
 }
 
 // PacketLen donne la longueur du premier paquet IP d'un lot concaténé.

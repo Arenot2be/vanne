@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// Refus immédiat. Quand une demande de connexion reçoit un RST, Windows la renvoie cinq fois
-// avant de prévenir l'application : deux secondes par adresse. Si toutes les connexions
+// Refus avant l'envoi. Une demande refusée est fermée par le pilote (divert/fermer_windows.go)
+// dès son premier paquet. Si toutes les connexions
 // sortantes d'une application sont bloquées, le pilote peut donc les refuser dès l'appel
 // « connect ». Le blocage des paquets reste en place derrière.
 

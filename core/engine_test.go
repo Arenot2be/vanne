@@ -80,8 +80,29 @@ func inject(l *channel.Endpoint, b []byte) {
 	pk.DecRef()
 }
 
+// far allonge le trajet de d dans chaque sens, sans changer l'ordre des paquets.
+func far(d time.Duration, to func([]byte)) func([]byte) {
+	if d == 0 {
+		return to
+	}
+	type item struct {
+		at time.Time
+		b  []byte
+	}
+	c := make(chan item, 1<<16)
+	go func() {
+		for x := range c {
+			time.Sleep(time.Until(x.at))
+			to(x.b)
+		}
+	}()
+	return func(b []byte) { c <- item{time.Now().Add(d), append([]byte(nil), b...)} }
+}
+
 // newLab relie PC et serveur. link > 0 ajoute un goulot d'étranglement (octets/s) côté descente.
-func newLab(t *testing.T, cfg *Config, link float64) *lab {
+func newLab(t *testing.T, cfg *Config, link float64) *lab { return newFarLab(t, cfg, link, 0) }
+
+func newFarLab(t *testing.T, cfg *Config, link float64, trip time.Duration) *lab {
 	l := &lab{sink: &memSink{use: map[string]int64{}}}
 	l.pc, l.pcL = newStack(t, [4]byte{192, 168, 1, 2})
 	l.srv, l.svL = newStack(t, [4]byte{93, 184, 216, 34})
@@ -89,11 +110,12 @@ func newLab(t *testing.T, cfg *Config, link float64) *lab {
 	if err := l.e.SetConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
+	toSrv := far(trip, func(b []byte) { inject(l.svL, b) })
 	l.e.Send = func(ps []*Packet) {
 		for _, p := range ps {
 			if p.Outbound {
 				l.wireUp.Add(int64(len(p.Data)))
-				inject(l.svL, p.Data)
+				toSrv(p.Data)
 			} else {
 				l.wire[(int(p.Data[20])<<8|int(p.Data[21]))&3].Add(int64(len(p.Data)))
 				inject(l.pcL, p.Data)
@@ -127,7 +149,7 @@ func newLab(t *testing.T, cfg *Config, link float64) *lab {
 	}
 	go pump(l.pcL, true, func(b []byte) { handle(b, true) })
 	if link == 0 {
-		go pump(l.svL, false, func(b []byte) { handle(b, false) })
+		go pump(l.svL, false, far(trip, func(b []byte) { handle(b, false) }))
 		return l
 	}
 	wire := make(chan []byte, 200) // file du modem : ~300 Ko
@@ -256,6 +278,12 @@ func TestUploadLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	near(t, "montée", l.push(c, 3*time.Second, 5*time.Second), 1e6, 0.08)
+	c.Close()
+}
+
+// push envoie sans arrêt et rend ce qui sort réellement du PC.
+func (l *lab) push(c net.Conn, warm, d time.Duration) float64 {
 	go io.Copy(io.Discard, c)
 	go func() {
 		b := make([]byte, 16<<10)
@@ -265,17 +293,57 @@ func TestUploadLimit(t *testing.T) {
 			}
 		}
 	}()
-	time.Sleep(3 * time.Second)
+	time.Sleep(warm)
 	n, t0 := l.wireUp.Load(), time.Now()
-	time.Sleep(5 * time.Second)
-	got := float64(l.wireUp.Load()-n) / time.Since(t0).Seconds()
-	t.Logf("montée : %.0f Ko/s (visé 1000)", got/1e3)
-	// La limite ne doit jamais être dépassée. En dessous, on tolère davantage : sur une
-	// machine de test au processeur saturé, TCP perd du terrain après chaque perte.
-	if got > 1.08e6 || got < 0.6e6 {
-		t.Error("montée hors tolérance")
+	time.Sleep(d)
+	return float64(l.wireUp.Load()-n) / time.Since(t0).Seconds()
+}
+
+// Un trajet long (200 ms aller-retour) ne doit pas empêcher d'atteindre la limite.
+func TestFarServer(t *testing.T) {
+	for _, dir := range []string{"down", "up"} {
+		l := newFarLab(t, cfgWith(&Rule{ID: "a", Kind: "limit", Target: app("steam"), Dir: dir, Rate: 1e6}), 0, 100*time.Millisecond)
+		l.serve(t, 8002)
+		c, err := l.dial(8002, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dir == "down" {
+			go io.Copy(io.Discard, c)
+			near(t, "descente lointaine", l.wireRate(8002, 6*time.Second, 5*time.Second), 1e6, 0.1)
+		} else {
+			near(t, "montée lointaine", l.push(c, 6*time.Second, 5*time.Second), 1e6, 0.1)
+		}
+		c.Close()
 	}
-	c.Close()
+}
+
+// Dix envois simultanés se partagent la limite sans que la file d'attente s'allonge.
+func TestManyUploads(t *testing.T) {
+	l := newLab(t, cfgWith(&Rule{ID: "a", Kind: "limit", Target: app("steam"), Dir: "up", Rate: 2e6}), 0)
+	l.serve(t, 8002)
+	for range 9 {
+		c, err := l.dial(8002, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go l.push(c, 0, 0)
+	}
+	c, err := l.dial(8002, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	near(t, "dix envois", l.push(c, 5*time.Second, 4*time.Second), 2e6, 0.08)
+	t0 := time.Now()
+	d, err := l.dial(8002, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	t.Logf("nouvelle connexion en %v", time.Since(t0))
+	if time.Since(t0) > 250*time.Millisecond {
+		t.Error("file d'attente trop longue")
+	}
 }
 
 func TestScopes(t *testing.T) {
@@ -571,5 +639,49 @@ func TestImmediateRefusal(t *testing.T) {
 		if len(e.BlockedPIDs()) != 0 {
 			t.Error(c.name, "bloque encore, règles suspendues")
 		}
+	}
+}
+
+// Quand la remise prend du retard, un paquet libre ne double pas ceux qui attendent.
+func TestOrder(t *testing.T) {
+	e := New(portRes{}, &memSink{use: map[string]int64{}})
+	e.SetConfig(cfgWith(&Rule{ID: "a", Kind: "limit", Target: Target{Kind: "all"}, Dir: "down", Rate: 100e3}))
+	var got []byte
+	e.Send = func(ps []*Packet) {
+		for _, p := range ps {
+			got = append(got, p.Data[40])
+		}
+	}
+	pkt := func(i byte) *Packet {
+		b := make([]byte, 1500)
+		b[0], b[2], b[3], b[8], b[9] = 0x45, 1500>>8, 1500&255, 64, TCP
+		copy(b[12:], []byte{8, 8, 8, 8, 192, 168, 1, 2, 0, 80, 200, 0})
+		b[32], b[33], b[40] = 5<<4, fACK, i
+		return &Packet{Data: b}
+	}
+	now, held := time.Now(), 0
+	for i := range byte(6) {
+		if i == 5 {
+			now = now.Add(time.Second) // la remise est en retard d'une seconde
+		}
+		if act, _ := e.Handle(pkt(i), false, now); act == Pass {
+			if held > 0 {
+				t.Error("paquet passé devant ceux qui attendent : ", i)
+			}
+		} else {
+			held++
+		}
+	}
+	e.Drain()
+	for i := 1; i < len(got); i++ {
+		if got[i] <= got[i-1] {
+			t.Error("désordre", got)
+		}
+	}
+	if held < 2 || len(got) != held {
+		t.Error("retenus", held, "rendus", len(got))
+	}
+	if act, _ := e.Handle(pkt(9), false, now.Add(time.Second)); act != Pass {
+		t.Error("retenu sans raison")
 	}
 }

@@ -84,6 +84,7 @@ type Flow struct {
 	closing  bool
 	logged   bool
 	lastOut  [2]time.Time
+	waiting  [2]int // paquets retenus, pas encore remis au pilote
 	drops    int64
 
 	scale [2]int // option « window scale » vue dans le SYN de chaque sens
@@ -91,15 +92,16 @@ type Flow struct {
 	grace time.Time // laisse arriver ce qui était en route quand la limite est posée
 }
 
-// scaled : les deux SYN ont été vus, on sait donc interpréter la fenêtre TCP.
-func (f *Flow) scaled() (int, bool) {
+// scaled donne le facteur de la fenêtre TCP annoncée dans le sens d, connu si les deux SYN
+// ont été vus.
+func (f *Flow) scaled(d int) (int, bool) {
 	if !f.syns[0] || !f.syns[1] {
 		return 0, false
 	}
 	if f.scale[0] < 0 || f.scale[1] < 0 {
 		return 0, true
 	}
-	return f.scale[Up], true
+	return f.scale[d], true
 }
 
 func (f *Flow) ProtoName() string {
@@ -214,6 +216,7 @@ type Engine struct {
 	ports    map[portKey]uint32
 	pids     map[uint32]*App
 	refused  map[string]time.Time
+	declined map[string]time.Time // réponses « refuser » ponctuelles, voir declinedFor
 	names    names
 	rules    []*rt
 	set      Settings
@@ -245,7 +248,7 @@ func New(res Resolver, sink Sink) *Engine {
 		ports: map[portKey]uint32{}, names: names{map[netip.Addr]nameEntry{}}, sessions: map[string]int{},
 		wake: make(chan struct{}, 1), stop: make(chan struct{}), usage: map[UseKey][2]int64{},
 		Send: func([]*Packet) {}, Notify: func(string, string) {}, OnAsk: func() {}, OnProc: func() {},
-		pids: map[uint32]*App{}, refused: map[string]time.Time{}, ver: 1}
+		pids: map[uint32]*App{}, refused: map[string]time.Time{}, declined: map[string]time.Time{}, ver: 1}
 	e.lastTick, e.flushed = time.Now(), time.Now()
 	return e
 }
@@ -547,6 +550,8 @@ func (e *Engine) evaluate(f *Flow) {
 			verdict, why = s, tr.T("Réponse pour cette session")
 		} else if f.override >= 0 {
 			verdict, why = f.override, tr.T("Réponse ponctuelle")
+		} else if time.Since(e.declined[f.askKey()]) < declinedFor {
+			verdict, why = vDeny, tr.T("Réponse ponctuelle")
 		}
 	}
 	if quotaBlock != "" {
@@ -649,27 +654,27 @@ func (e *Engine) Handle(p *Packet, sniff bool, now time.Time) (act Action, reply
 			var buf [8]*limiter
 			ls = append(append(buf[:0], ls...), &e.prio.lim[d][f.class])
 		}
-		scale, soft := f.scaled()
-		if soft && d == Up && h.flags&(fSYN|fRST) == 0 && size <= 1500 {
-			if r := e.downRate(f); r > 0 {
-				clampWindow(p, h, scale, r*0.2+3000)
+		scale, soft := f.scaled(d)
+		if soft && h.flags&(fSYN|fRST) == 0 && size <= 1500 {
+			if w := e.window(f, 1-d, now); w > 0 {
+				clampWindow(p, h, scale, w)
 			}
 		}
-		if soft && d == Down && now.Before(f.grace) {
+		if soft && d == Down && now.Before(f.grace) || h.proto == TCP && h.flags&fSYN != 0 { // une demande de connexion n'attend pas
 			ls = nil
 		}
-		at, ok := reserve(ls, size, now, soft && d == Down)
+		at, ok := reserve(ls, size, now, soft)
 		if !ok {
 			f.drops++
 			return Drop, nil
 		}
-		if at.Before(f.lastOut[d]) && f.lastOut[d].After(now) {
+		if f.waiting[d] > 0 && at.Before(f.lastOut[d]) {
 			at = f.lastOut[d]
 		}
 		e.count(f, d, size)
-		if at.After(now) {
-			f.lastOut[d] = at
-			e.enqueue(p.clone(), at)
+		// Même en retard, un paquet ne double pas ceux qui attendent : TCP croirait à une perte.
+		if at.After(now) || f.waiting[d] > 0 {
+			e.enqueue(p.clone(), f, d, at)
 			return Hold, nil
 		}
 		return Pass, nil
@@ -678,21 +683,25 @@ func (e *Engine) Handle(p *Packet, sniff bool, now time.Time) (act Action, reply
 	return Pass, nil
 }
 
-// downRate donne la limite de descente la plus basse qui s'applique au flux, 0 si aucune.
-func (e *Engine) downRate(f *Flow) float64 {
-	r := 0.0
+// window donne la plus petite fenêtre TCP permise par les limites du flux dans le sens d,
+// 0 si aucune ne s'applique.
+func (e *Engine) window(f *Flow, d int, now time.Time) float64 {
+	w := 0.0
 	low := func(l *limiter) {
-		if l.rate > 0 && (r == 0 || l.rate < r) {
-			r = l.rate
+		if l.rate <= 0 {
+			return
+		}
+		if x := l.window(now); w == 0 || x < w {
+			w = x
 		}
 	}
-	for _, l := range f.lims[Down] {
+	for _, l := range f.lims[d] {
 		low(l)
 	}
 	if e.hasPrio {
-		low(&e.prio.lim[Down][f.class])
+		low(&e.prio.lim[d][f.class])
 	}
-	return r
+	return w
 }
 
 func (e *Engine) count(f *Flow, d, n int) {
@@ -831,6 +840,11 @@ func (e *Engine) tick(now time.Time) {
 			delete(e.refused, k)
 		}
 	}
+	for k, t := range e.declined {
+		if now.Sub(t) > declinedFor {
+			delete(e.declined, k)
+		}
+	}
 	if len(e.pids) > 5000 {
 		e.pids = map[uint32]*App{}
 	}
@@ -856,8 +870,16 @@ func (e *Engine) tick(now time.Time) {
 	}
 }
 
+// declinedFor : une application refusée réessaie souvent aussitôt ; sans ce délai, la même
+// question reviendrait en boucle.
+const declinedFor = 5 * time.Second
+
+func (f *Flow) askKey() string {
+	return f.App.Key + "|" + f.host() + "|" + f.Key.Remote.String() + f.ProtoName()
+}
+
 func (e *Engine) ask(f *Flow, now time.Time) {
-	key := f.App.Key + "|" + f.host() + "|" + f.Key.Remote.String() + f.ProtoName()
+	key := f.askKey()
 	for _, p := range e.pending {
 		if p.key == key {
 			for _, x := range p.flows {
@@ -901,6 +923,9 @@ func (e *Engine) Answer(id string, allow, session bool) bool {
 		if p != hit && !(session && p.App == hit.App) {
 			keep = append(keep, p)
 			continue
+		}
+		if !allow {
+			e.declined[p.key] = time.Now()
 		}
 		for _, f := range p.flows {
 			f.override = v

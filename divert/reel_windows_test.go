@@ -120,12 +120,46 @@ func TestVraiPilote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Règle par filtre : refus par paquet, Windows insiste environ deux secondes.
-	el, err := dial(net.JoinHostPort(ips[0].String(), "443"))
-	t.Logf("règle par filtre : %v, %v", el, err)
-	if err == nil {
-		t.Error("connexion bloquée acceptée")
+	// Règle par filtre : la demande part, puis Windows la ferme aussitôt.
+	quick := func(what, addr string) {
+		t.Helper()
+		el, err := dial(addr)
+		t.Logf("%s : %v, %v", what, el, err)
+		if err == nil || el > 500*time.Millisecond {
+			t.Error("le refus devrait être immédiat")
+		}
 	}
+	for range 5 {
+		quick("règle par filtre", net.JoinHostPort(ips[0].String(), "443"))
+	}
+	if os.Getenv("VANNE_IPV6") != "" { // route factice posée par le test automatique
+		quick("règle par filtre, IPv6", "[2001:db8:2::1]:443")
+	}
+
+	// Question : l'application attend la réponse, puis elle est prévenue aussitôt.
+	cfg.Rules[0].Action = "ask"
+	e.SetConfig(cfg)
+	answered := make(chan time.Time, 1)
+	go func() {
+		for range 500 {
+			if p := e.Snapshot().Pending; len(p) > 0 {
+				time.Sleep(300 * time.Millisecond)
+				answered <- time.Now()
+				e.Answer(p[0].ID, false, false)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		answered <- time.Time{}
+	}()
+	_, err = dial(net.JoinHostPort(ips[0].String(), "443"))
+	el := time.Since(<-answered)
+	t.Logf("question refusée : %v après la réponse, %v", el, err)
+	if err == nil || el > 500*time.Millisecond {
+		t.Error("le refus devrait suivre la réponse")
+	}
+	quick("nouvel essai sans nouvelle question", net.JoinHostPort(ips[0].String(), "443"))
+	cfg.Rules[0].Action = "deny"
 
 	// Règle par application : refus immédiat, sans toucher au trafic interne.
 	key := ""
@@ -239,7 +273,7 @@ func TestEnfant(t *testing.T) {
 			c.Close()
 			t.Error("connexion bloquée acceptée")
 		}
-		if i > 0 && el > time.Second {
+		if el > 500*time.Millisecond { // y compris la toute première connexion du programme
 			t.Error("le refus devrait être immédiat")
 		}
 	}
