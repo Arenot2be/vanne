@@ -49,7 +49,14 @@ type Rule struct {
 	OnReach  string     `json:"onReach,omitempty"` // notify, block, limit
 	Schedule []Slot     `json:"schedule,omitempty"`
 	Expires  *time.Time `json:"expires,omitempty"`
-	OnQuota  string     `json:"onQuota,omitempty"` // active seulement une fois ce quota atteint
+	OnQuota  string     `json:"onQuota,omitempty"`  // active seulement une fois ce quota atteint
+	Profiles []string   `json:"profiles,omitempty"` // vide : dans tous les profils ; sinon remplace la même règle générale
+}
+
+// Profile regroupe des règles qui n'agissent que lorsqu'il est choisi (Settings.Profile).
+type Profile struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 type Cond struct {
@@ -85,18 +92,23 @@ type Settings struct {
 	Language      string `json:"language"` // "" (celle de Windows), fr, en
 	Remote        bool   `json:"remote"`
 	RemotePort    int    `json:"remotePort"`
+	Profile       string `json:"profile"`              // profil choisi, "" = aucun
+	Updates       string `json:"updates"`              // recherche de mise à jour : "" (pas encore demandé), on, off
+	UpdateSkip    string `json:"updateSkip,omitempty"` // version que l'utilisateur a écartée
+	UpdateTold    string `json:"updateTold,omitempty"` // version déjà annoncée par une notification
 }
 
 type Config struct {
 	Rules    []*Rule             `json:"rules"`
 	Filters  []*Filter           `json:"filters"`
+	Profiles []Profile           `json:"profiles"`
 	Tags     map[string][]string `json:"tags"`
 	Users    []User              `json:"users"`
 	Settings Settings            `json:"settings"`
 }
 
 func DefaultConfig() *Config {
-	return &Config{Rules: []*Rule{}, Users: []User{}, Tags: map[string][]string{},
+	return &Config{Rules: []*Rule{}, Users: []User{}, Profiles: []Profile{}, Tags: map[string][]string{},
 		Filters: []*Filter{
 			{ID: "internet", Name: "Internet", Match: "all", Conds: []Cond{{Field: "zone", Value: "internet"}}},
 			{ID: "lan", Name: tr.T("Réseau local"), Match: "all", Conds: []Cond{{Field: "zone", Value: "lan"}}},
@@ -163,6 +175,30 @@ func (r *Rule) Validate() error {
 	}
 	return nil
 }
+
+// CheckProfiles refuse une règle liée à un profil disparu : elle ne s'activerait plus jamais.
+func (c *Config) CheckProfiles() error {
+	have := map[string]bool{"": true}
+	for _, p := range c.Profiles {
+		if p.ID == "" || strings.TrimSpace(p.Name) == "" {
+			return errors.New(tr.T("donnez un nom au profil"))
+		}
+		have[p.ID] = true
+	}
+	for _, r := range c.Rules {
+		for _, id := range r.Profiles {
+			if id == "" || !have[id] {
+				return fmt.Errorf(tr.T("la règle « %s » dépend d'un profil qui n'existe plus"), r.Name)
+			}
+		}
+	}
+	if !have[c.Settings.Profile] {
+		return errors.New(tr.T("ce profil n'existe plus"))
+	}
+	return nil
+}
+
+func (r *Rule) inProfile(id string) bool { return len(r.Profiles) == 0 || oneOf(id, r.Profiles...) }
 
 // scheduled dit si la règle est active à cet instant. Une plage qui finit avant de
 // commencer (22:00 → 06:00) se poursuit le lendemain matin.

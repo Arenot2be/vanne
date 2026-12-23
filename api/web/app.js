@@ -70,13 +70,23 @@ const ACTIONS = { allow: L('Autoriser'), ask: L('Demander'), deny: L('Bloquer') 
 let cfg, meta, snap, ver = 0, view = 'activity', sel = null, drag = false;
 const opened = new Set();
 const canEdit = () => meta.role === 'admin';
+const profileName = id => cfg.profiles.find(p => p.id === id)?.name || '';
+// Choix du profil, toujours visible dès qu'il en existe un.
+function drawProfile() {
+  const n = $('.prof'); if (!n) return;
+  n.hidden = !cfg.profiles.length;
+  if (n.contains(document.activeElement) && n.dataset.n === String(cfg.profiles.length)) { $('select', n).value = cfg.settings.profile; return; }
+  n.dataset.n = cfg.profiles.length;
+  fill(n, el('span', {}, L('Profil')), el('select', { disabled: !canEdit(), onchange: e => { const v = e.target.value; e.target.blur(); setting({ profile: v }); } }, opt({ '': L('Normal') }, cfg.settings.profile), cfg.profiles.map(p => el('option', { value: p.id, selected: p.id === cfg.settings.profile }, p.name))));
+}
 const askMode = new URLSearchParams(location.search).has('ask');
 
 async function loadConfig() {
   meta = await api('GET', '/api/config');
   cfg = meta.config; ver = meta.ver;
-  for (const k of ['rules', 'filters', 'users']) cfg[k] ||= [];
+  for (const k of ['rules', 'filters', 'users', 'profiles']) cfg[k] ||= [];
   cfg.tags ||= {};
+  drawProfile();
 }
 async function start() {
   try { await loadConfig(); } catch (e) { return e.status === 401 ? login() : fatal(e.message); }
@@ -108,8 +118,9 @@ let page, live = () => {}, gauge;
 function shell() {
   gauge = makeGauge();
   page = el('section', { class: 'page' });
-  const nav = el('nav', { 'aria-label': 'Sections' }, Object.entries(VIEWS).map(([k, v]) => el('button', { 'data-v': k, onclick: () => go(k) }, v[0])), el('div', { class: 'state' }));
+  const nav = el('nav', { 'aria-label': 'Sections' }, Object.entries(VIEWS).map(([k, v]) => el('button', { 'data-v': k, onclick: () => go(k) }, v[0])), el('label', { class: 'prof' }), el('div', { class: 'state' }));
   fill(root, gauge.node, nav, page);
+  drawProfile();
   go('activity');
 }
 function go(v) {
@@ -202,13 +213,20 @@ function makeGauge() {
 // ---------- la vanne ----------
 const LO = 1e3, HI = 125e6, pos = v => Math.min(1, Math.max(0, Math.log(v / LO) / Math.log(HI / LO)));
 const snapRate = p => { const v = LO * (HI / LO) ** p, m = 10 ** (Math.floor(Math.log10(v)) - 1); return Math.round(v / m) * m; };
-const plain = r => !r.schedule?.length && !r.onQuota && !r.expires;
-const quickLimit = (app, dir) => cfg.rules.find(r => r.kind === 'limit' && r.target.kind === 'app' && r.target.id === app && r.dir === dir && plain(r));
-const appRule = (app, kind) => cfg.rules.find(r => r.kind === kind && r.target.kind === 'app' && r.target.id === app && plain(r) && (kind !== 'block' || r.dir === 'both'));
+const plain = r => !r.schedule?.length && !r.onQuota && !r.expires && (!r.profiles?.length || r.profiles.includes(cfg.settings.profile));
+// Règle visée par un réglage rapide. Dans un profil, on ne touche jamais à la règle générale :
+// own est la règle du profil, gen la règle générale qu'elle remplace.
+const quick = f => { const l = cfg.rules.filter(f), gen = l.find(r => !r.profiles?.length); return cfg.settings.profile ? { own: l.find(r => r.profiles?.length), gen } : { own: gen }; };
+const shown = q => q.own || q.gen;
+const FREE = 1e12; // débit d'une règle de profil qui lève la limite générale
+const here = () => cfg.settings.profile ? { profiles: [cfg.settings.profile] } : {};
+const quickLimit = (app, dir) => quick(r => r.kind === 'limit' && r.target.kind === 'app' && r.target.id === app && r.dir === dir && plain(r));
+const appRule = (app, kind) => quick(r => r.kind === kind && r.target.kind === 'app' && r.target.id === app && plain(r) && (kind !== 'block' || r.dir === 'both'));
 const setLimit = tryDo(async (app, dir, rate, scope) => {
-  const o = quickLimit(app.key, dir);
+  const { own: o, gen } = quickLimit(app.key, dir);
+  if (!rate && gen?.enabled) rate = FREE;
   if (!rate) { if (o) await remove('rule', o.id); return; }
-  await save('rule', { ...(o || { kind: 'limit', target: { kind: 'app', id: app.key }, dir, name: app.name }), enabled: true, rate, scope: scope || o?.scope || 'shared' });
+  await save('rule', { ...(o || { kind: 'limit', target: { kind: 'app', id: app.key }, dir, name: app.name, ...here() }), enabled: true, rate, scope: scope || o?.scope || 'shared' });
 });
 function valve(app, k) {
   const dir = k ? 'up' : 'down';
@@ -235,15 +253,15 @@ function valve(app, k) {
     e.preventDefault(); const p = (val ? pos(val) : 1) + s; mine = true; paint(p >= 1 ? 0 : snapRate(Math.max(0, p)));
     clearTimeout(timer); timer = setTimeout(async () => { await setLimit(app, dir, val); mine = false; }, 600);
   };
-  return { node, update(r) { setText(rate, fmtRate(r)); flow.style.width = (r > 50 ? Math.max(1, pos(r) * 100) : 0) + '%'; if (!mine) { const q = quickLimit(app.key, dir); paint(q?.enabled ? q.rate : 0); } } };
+  return { node, update(r) { setText(rate, fmtRate(r)); flow.style.width = (r > 50 ? Math.max(1, pos(r) * 100) : 0) + '%'; if (!mine) { const q = shown(quickLimit(app.key, dir)); paint(q?.enabled && q.rate < FREE ? q.rate : 0); } } };
 }
 function limitDialog(app, dir) {
-  const o = quickLimit(app.key, dir), v = unitInput(o?.rate || 1e6, rateUnits(), { autofocus: true, required: true });
+  const o = shown(quickLimit(app.key, dir)), v = unitInput(o?.rate < FREE && o.rate || 1e6, rateUnits(), { autofocus: true, required: true });
   const sc = el('select', {}, el('option', { value: 'shared' }, L('Toute l’application')), el('option', { value: 'conn', selected: o?.scope === 'conn' }, L('Chaque connexion séparément')));
   dialog(L('{0} de {1}', DIRS[dir], app.name), [field(L('Débit maximal'), v), field(L('S’applique à'), sc)], () => {
     if (v.get() < 100) throw new Error(L('Indiquez un débit supérieur à zéro.'));
     return setLimit(app, dir, v.get(), sc.value);
-  }, L('Limiter'), o && (() => remove('rule', o.id)), L('Retirer la limite'));
+  }, L('Limiter'), o?.rate < FREE && (() => setLimit(app, dir, 0)), L('Retirer la limite'));
 }
 
 // ---------- activité ----------
@@ -267,23 +285,23 @@ function activity() {
     const v = [valve(a, 0), valve(a, 1)], sub = el('small'), sess = el('td', { class: 'r' });
     const pr = pick('priority', LEVELS.map((t, i) => [String(i), t]), L('Priorité')), bl = pick('block', [['', L('Par défaut')], ...Object.entries(ACTIONS)], L('Connexions'));
     pr.onchange = tryDo(async () => {
-      const o = appRule(a.key, 'priority');
-      if (pr.value === '2') { if (o) await remove('rule', o.id); } else await save('rule', { ...(o || { kind: 'priority', target: { kind: 'app', id: a.key }, name: a.name }), enabled: true, level: +pr.value });
+      const { own: o, gen } = appRule(a.key, 'priority');
+      if (pr.value === '2' && !gen?.enabled) { if (o) await remove('rule', o.id); } else await save('rule', { ...(o || { kind: 'priority', target: { kind: 'app', id: a.key }, name: a.name, ...here() }), enabled: true, level: +pr.value });
     });
     bl.onchange = tryDo(async () => {
-      const o = appRule(a.key, 'block');
-      if (!bl.value) { if (o) await remove('rule', o.id); } else await save('rule', { ...(o || { kind: 'block', target: { kind: 'app', id: a.key }, name: a.name, dir: 'both' }), enabled: true, action: bl.value });
+      const { own: o } = appRule(a.key, 'block');
+      if (!bl.value) { if (o) await remove('rule', o.id); } else await save('rule', { ...(o || { kind: 'block', target: { kind: 'app', id: a.key }, name: a.name, dir: 'both', ...here() }), enabled: true, action: bl.value });
     });
     const tr = el('tr', { class: 'app', onclick: () => { sel = sel === a.key ? null : a.key; gauge.load(); live(); } },
       el('td', {}, el('div', { class: 'name' }, tw, icon(a), el('div', {}, el('b', { title: a.path }, a.name), sub))), el('td', {}, v[0].node), el('td', {}, v[1].node), el('td', {}, pr), el('td', {}, bl), sess);
     return { tr, conns: new Map(), update(a, fl) {
       tr.classList.toggle('idle', !fl.length); tr.classList.toggle('sel', sel === a.key);
-      const b = appRule(a.key, 'block'); tr.classList.toggle('cut', !!b?.enabled && b.action === 'deny');
+      const b = shown(appRule(a.key, 'block')); tr.classList.toggle('cut', !!b?.enabled && b.action === 'deny');
       tw.setAttribute('aria-expanded', opened.has(a.key)); tw.style.visibility = fl.length ? '' : 'hidden';
       const den = fl.filter(f => f.state === 1).length;
       setText(sub, (a.service ? a.service + ', ' : '') + (fl.length ? L(fl.length > 1 ? '{0} connexions' : '{0} connexion', fl.length) : L('inactive')) + (den ? ', ' + L(den > 1 ? '{0} bloquées' : '{0} bloquée', den) : ''));
       v[0].update(a.rate[0]); v[1].update(a.rate[1]);
-      if (document.activeElement !== pr) { const p = appRule(a.key, 'priority'); pr.value = p?.enabled ? String(p.level) : '2'; }
+      if (document.activeElement !== pr) { const p = shown(appRule(a.key, 'priority')); pr.value = p?.enabled ? String(p.level) : '2'; }
       if (document.activeElement !== bl) bl.value = b?.enabled ? b.action : '';
       setText(sess, fmtBytes(a.sess[0] + a.sess[1])); sess.title = L('Depuis le démarrage de Vanne : descente {0}, montée {1}', fmtBytes(a.sess[0]), fmtBytes(a.sess[1]));
     } };
@@ -321,9 +339,13 @@ function activity() {
     if (snap.error) n.push(el('div', { class: 'notice' }, el('span', {}, el('b', {}, L('Le trafic n’est pas capturé. ')), snap.error + '.')));
     if (meta.remoteError) n.push(el('div', { class: 'notice' }, el('span', {}, meta.remoteError)));
     if (cfg.settings.paused) n.push(el('div', { class: 'notice calm' }, el('span', {}, L('Toutes les règles sont suspendues.')), canEdit() && el('button', { class: 'btn', onclick: () => setting({ paused: false }) }, L('Reprendre'))));
+    if (canEdit() && meta.local && !cfg.settings.updates) n.push(el('div', { class: 'notice calm' }, el('span', {}, L('Vérifier une fois par jour si une nouvelle version de Vanne existe ? Vanne interroge GitHub, qui voit alors votre adresse IP, comme tout site web.')),
+      el('button', { class: 'btn', onclick: tryDo(async () => { await setting({ updates: 'on' }); await checkUpdate(); }) }, L('Vérifier')), el('button', { class: 'btn', onclick: () => setting({ updates: 'off' }) }, L('Non merci'))));
+    if (newer()) n.push(el('div', { class: 'notice calm' }, el('span', {}, L('Vanne {0} est disponible.', meta.latest)), updateLink(), canEdit() && el('button', { class: 'btn', onclick: () => setting({ updateSkip: meta.latest }) }, L('Ignorer cette version'))));
+    if (cfg.settings.profile) n.push(el('div', { class: 'mute', style: 'margin-bottom:10px' }, L('Profil « {0} » : les limites, priorités et blocages choisis ici ne valent que pour lui.', profileName(cfg.settings.profile))));
     for (const p of snap.pending) n.push(el('div', { class: 'notice calm' }, el('span', {}, el('b', {}, p.name), L(p.in ? ' reçoit une connexion de ' : ' veut joindre '), p.host + ' :' + p.port), canEdit() && [
       el('button', { class: 'btn', onclick: () => answer(p.id, true, 'always') }, L('Toujours autoriser')), el('button', { class: 'btn danger', onclick: () => answer(p.id, false, 'always') }, L('Toujours bloquer'))]));
-    const sig = [snap.error, meta.remoteError, cfg.settings.paused, ...snap.pending.map(p => p.id)].join();
+    const sig = [snap.error, meta.remoteError, cfg.settings.paused, cfg.settings.updates, newer(), profileName(cfg.settings.profile), ...snap.pending.map(p => p.id)].join();
     if (notices.dataset.s !== sig) { notices.dataset.s = sig; fill(notices, n); }
     const a = snap.apps.find(x => x.key === sel);
     split.style.gridTemplateColumns = a ? '' : 'minmax(0,1fr)'; info.hidden = !a; if (!a) { infoKey = null; info.style.display = 'none'; return; }
@@ -333,6 +355,9 @@ function activity() {
   };
   live();
 }
+const newer = () => meta.latest && meta.latest !== cfg.settings.updateSkip && meta.latest;
+const updateLink = () => meta.canOpen ? el('button', { class: 'btn main', onclick: tryDo(() => api('POST', '/api/update/open')) }, L('Voir et télécharger')) : el('a', { class: 'btn main', href: meta.latestURL, target: '_blank', rel: 'noreferrer' }, L('Voir et télécharger'));
+async function checkUpdate() { const r = await api('POST', '/api/update/check'); await loadConfig(); refresh(); live(); toast(r.latest ? L('Vanne {0} est disponible.', r.latest) : L('Vous avez la dernière version.')); }
 const answer = tryDo((id, allow, scope) => api('POST', '/api/answer', { id, allow, scope }));
 function appInfo(n, a, fl) {
   const tags = cfg.tags[a.key] || [], setTags = tryDo(async t => { await api('POST', '/api/tags', { app: a.key, tags: t }); await loadConfig(); document.activeElement.blur(); live(); });
@@ -375,15 +400,15 @@ const opt = (o, v) => Object.entries(o).map(([k, t]) => el('option', { value: k,
 function appChoices() { const m = new Map(meta.apps?.map(a => [a.key, a.name])); for (const a of snap?.apps || []) m.set(a.key, a.name + (a.service && a.name !== a.service ? ` (${a.service})` : '')); m.delete('?'); return [...m].sort((a, b) => a[1].localeCompare(b[1], LANG)); }
 const targetName = t => t.kind === 'all' ? L('Tout le trafic') : t.kind === 'tag' ? L('Étiquette {0}', t.id) : t.kind === 'filter' ? cfg.filters.find(f => f.id === t.id)?.name || L('Filtre supprimé') : new Map(appChoices()).get(t.id) || t.id;
 function describe(r) {
-  const more = [r.schedule?.length && L('selon l’horaire'), r.onQuota && L('une fois le quota atteint'), r.expires && L('jusqu’au {0}', new Date(r.expires).toLocaleString(LOC, { dateStyle: 'short', timeStyle: 'short' }))].filter(Boolean).join(', ');
-  const t = { limit: () => L('{0} à {1} max', DIRS[r.dir], fmtRate(r.rate)) + ({ app: L(' par application'), conn: L(' par connexion') }[r.scope] || ''), priority: () => L('Priorité {0}', LEVELS[r.level].toLowerCase()),
+  const more = [r.profiles?.length && L(r.profiles.length > 1 ? 'profils {0}' : 'profil {0}', r.profiles.map(profileName).join(', ')), r.schedule?.length && L('selon l’horaire'), r.onQuota && L('une fois le quota atteint'), r.expires && L('jusqu’au {0}', new Date(r.expires).toLocaleString(LOC, { dateStyle: 'short', timeStyle: 'short' }))].filter(Boolean).join(', ');
+  const t = { limit: () => r.rate >= FREE ? L('{0} sans limite', DIRS[r.dir]) : L('{0} à {1} max', DIRS[r.dir], fmtRate(r.rate)) + ({ app: L(' par application'), conn: L(' par connexion') }[r.scope] || ''), priority: () => L('Priorité {0}', LEVELS[r.level].toLowerCase()),
     block: () => (r.action === 'ask' ? L('Demander pour') : ACTIONS[r.action]) + { in: L(' les connexions entrantes'), out: L(' les connexions sortantes'), both: L(' les connexions') }[r.dir],
     quota: () => L('{0} {1}, puis {2}', fmtBytes(r.bytes), PERIODS[r.period], { notify: L('prévenir'), block: L('bloquer'), limit: L('limiter à {0}', fmtRate(r.rate)) }[r.onReach]) }[r.kind]();
   return t + (more ? ', ' + more : '');
 }
 function ruleDialog(r0) {
   if (!canEdit()) return;
-  const r = { kind: 'limit', dir: r0.kind === 'block' ? 'both' : 'down', rate: 1e6, scope: 'shared', level: 1, action: 'deny', bytes: 50e9, period: 'month', startDay: 1, onReach: 'notify', target: { kind: 'all' }, enabled: true, ...r0, schedule: structuredClone(r0.schedule || []) };
+  const r = { kind: 'limit', dir: r0.kind === 'block' ? 'both' : 'down', rate: 1e6, scope: 'shared', level: 1, action: 'deny', bytes: 50e9, period: 'month', startDay: 1, onReach: 'notify', target: { kind: 'all' }, enabled: true, ...r0, schedule: structuredClone(r0.schedule || []), profiles: [...(r0.profiles || (r0.id ? [] : here().profiles) || [])] };
   const name = el('input', { value: r.name || '' });
   const kind = el('select', { disabled: !!r.id }, opt({ limit: L('Limite de débit'), priority: L('Priorité'), block: L('Pare-feu'), quota: 'Quota' }, r.kind));
   const tk = el('select', { 'aria-label': L('Type de cible') }, opt({ all: L('Tout le trafic'), app: 'Application', tag: L('Étiquette'), filter: L('Filtre') }, r.target.kind));
@@ -416,12 +441,14 @@ function ruleDialog(r0) {
   drawSlots();
   const exp = el('input', { type: 'datetime-local', value: r.expires ? new Date(new Date(r.expires) - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16) : '' });
   const quotas = cfg.rules.filter(q => q.kind === 'quota' && q.id !== r.id), oq = el('select', {}, el('option', { value: '' }, L('Toujours')), quotas.map(q => el('option', { value: q.id, selected: q.id === r.onQuota }, L('Quand « {0} » est atteint', q.name || describe(q)))));
+  const profs = el('div', { style: 'display:grid;gap:6px' }, el('div', { class: 'days' }, cfg.profiles.map(p => el('label', {}, el('input', { type: 'checkbox', checked: r.profiles.includes(p.id), onchange: e => { r.profiles = e.target.checked ? [...r.profiles, p.id] : r.profiles.filter(x => x !== p.id); } }), p.name))),
+    el('small', { class: 'mute' }, L('Sans choix, la règle agit dans tous les profils. Une règle de profil remplace la même règle générale.')));
   const known = r.id && cfg.rules.some(x => x.id === r.id);
-  dialog(known ? L('Modifier la règle') : L('Nouvelle règle'), [field('Type', kind), group(L('Cible'), el('span', { class: 'row' }, tk, ti)), fields, field(L('Nom'), name), group(L('Horaires'), slots), field(L('Expire le'), exp), quotas.length > 0 && field('Active', oq)], async () => {
+  dialog(known ? L('Modifier la règle') : L('Nouvelle règle'), [field('Type', kind), group(L('Cible'), el('span', { class: 'row' }, tk, ti)), fields, field(L('Nom'), name), cfg.profiles.length > 0 && group(L('Profils'), profs), group(L('Horaires'), slots), field(L('Expire le'), exp), quotas.length > 0 && field('Active', oq)], async () => {
     if (tk.value !== 'all' && !ti.value) throw new Error(L('Choisissez une cible.'));
     if (r.schedule.some(s => !s.days.length)) throw new Error(L('Cochez au moins un jour pour chaque plage horaire.'));
     const t = { kind: tk.value, id: tk.value === 'all' ? '' : ti.value };
-    await save('rule', { id: r.id || '', kind: kind.value, enabled: r.enabled, target: t, name: name.value.trim() || targetName(t), level: 0, ...get(), schedule: r.schedule, expires: exp.value ? new Date(exp.value).toISOString() : null, onQuota: kind.value === 'quota' ? '' : oq.value });
+    await save('rule', { id: r.id || '', kind: kind.value, enabled: r.enabled, target: t, name: name.value.trim() || targetName(t), level: 0, ...get(), schedule: r.schedule, profiles: r.profiles, expires: exp.value ? new Date(exp.value).toISOString() : null, onQuota: kind.value === 'quota' ? '' : oq.value });
   }, known ? L('Enregistrer') : L('Créer la règle'), known && (() => remove('rule', r.id)));
 }
 
@@ -432,14 +459,26 @@ function rulesPage() {
   const move = tryDo(async (r, d) => { const ids = cfg.rules.map(x => x.id), i = ids.indexOf(r.id), o = ids.indexOf(list[list.indexOf(r) + d].id); ids.splice(i, 1); ids.splice(o, 0, r.id); await api('POST', '/api/order', ids); await loadConfig(); refresh(); });
   const def = el('select', { 'aria-label': L('Connexions sans règle'), disabled: !canEdit(), onchange: e => setting({ defaultAction: e.target.value }) }, opt(ACTIONS, cfg.settings.defaultAction));
   fill(page, el('div', { class: 'head' }, el('h2', {}, L('Règles')), el('span', { class: 'sp' }), el('span', { class: 'row' }, L('Connexions Internet sans règle'), def), canEdit() && list.length > 1 && el('button', { class: 'btn danger', onclick: () => dialog(L('Supprimer toutes les règles ?'), [el('p', {}, L('Les {0} règles de cette page seront supprimées et cesseront d’agir aussitôt. Les quotas et les filtres restent en place.', list.length))], () => removeRules(list), L('Tout supprimer')) }, L('Tout supprimer')), canEdit() && el('button', { class: 'btn main', onclick: () => ruleDialog({}) }, L('Nouvelle règle'))),
+    (canEdit() || cfg.profiles.length > 0) && el('div', { class: 'profs' }, el('b', {}, L('Profils')), cfg.profiles.map(p => el('button', { class: 'link', disabled: !canEdit(), title: L('Modifier le profil'), onclick: () => profileDialog(p) }, p.name)),
+      !cfg.profiles.length && el('span', { class: 'mute' }, L('Un profil, comme « Jeu », regroupe des règles qui n’agissent que lorsque vous le choisissez.')), canEdit() && el('button', { class: 'btn', onclick: () => profileDialog() }, L('Nouveau profil'))),
     !list.length ? el('div', { class: 'empty' }, el('p', {}, L('Aucune règle. Dans Activité, glissez la vanne d’une application pour la limiter, ou créez ici une règle avec horaire, filtre ou étiquette.'))) :
     el('div', { class: 'scroll' }, el('table', {}, el('thead', {}, el('tr', {}, ['Active', L('Cible'), 'Type', L('Effet'), L('État'), ''].map(t => el('th', {}, t)))), el('tbody', {}, list.map((r, i) => {
       const st = el('td'); state.set(r.id, st);
       return el('tr', { class: r.enabled ? '' : 'off' }, el('td', {}, el('input', { type: 'checkbox', checked: r.enabled, disabled: !canEdit(), 'aria-label': L('Activer {0}', r.name || ''), onchange: tryDo(e => save('rule', { ...r, enabled: e.target.checked })) })), el('td', {}, el('b', {}, targetName(r.target)), r.name && r.name !== targetName(r.target) ? el('div', { class: 'mute' }, r.name) : ''), el('td', {}, KIND[r.kind]), el('td', {}, canEdit() ? el('button', { class: 'link', onclick: () => ruleDialog(r) }, describe(r)) : describe(r)), st,
         el('td', { class: 'r' }, canEdit() && [el('button', { class: 'btn', disabled: !i, 'aria-label': L('Monter'), onclick: () => move(r, -1) }, '↑'), ' ', el('button', { class: 'btn', disabled: i === list.length - 1, 'aria-label': L('Descendre'), onclick: () => move(r, 1) }, '↓'), ' ', el('button', { class: 'btn danger', 'aria-label': L('Supprimer la règle {0}', r.name || targetName(r.target)), onclick: () => removeRules([r]) }, L('Supprimer'))]));
     })))), list.length > 1 && el('p', { class: 'mute', style: 'margin-top:10px' }, L('Pour le pare-feu et les priorités, la première règle qui correspond l’emporte. Les limites se cumulent.')));
-  live = () => { for (const v of snap?.rules || []) { const n = state.get(v.id); if (!n) continue; const r = cfg.rules.find(x => x.id === v.id), t = !r?.enabled ? L('désactivée') : v.active ? L('agit') : L('en attente'); if (n.dataset.t !== t) { n.dataset.t = t; fill(n, el('span', { class: 'pill' + (v.active ? ' on' : '') }, t)); } } };
+  live = () => { for (const v of snap?.rules || []) { const n = state.get(v.id); if (!n) continue; const r = cfg.rules.find(x => x.id === v.id), t = !r?.enabled ? L('désactivée') : v.active ? L('agit') : r.profiles?.length && !r.profiles.includes(cfg.settings.profile) ? L('hors profil') : r?.enabled && !r.profiles?.length && snap.rules.some(x => x.active && replaces(cfg.rules.find(y => y.id === x.id), r)) ? L('remplacée') : L('en attente'); if (n.dataset.t !== t) { n.dataset.t = t; fill(n, el('span', { class: 'pill' + (v.active ? ' on' : '') }, t)); } } };
   live();
+}
+
+const replaces = (a, b) => a?.profiles?.length && a.kind === b.kind && a.target.kind === b.target.kind && (a.target.id || '') === (b.target.id || '') && (a.kind === 'priority' || a.dir === b.dir);
+function profileDialog(p) {
+  const name = el('input', { value: p?.name || '', required: true, maxlength: '40', autofocus: true, placeholder: p ? '' : L('Jeu') });
+  const own = p ? cfg.rules.filter(r => r.profiles?.length === 1 && r.profiles[0] === p.id).length : 0;
+  dialog(p ? L('Modifier le profil') : L('Nouveau profil'), [field(L('Nom'), name), own > 0 && el('p', { class: 'mute' }, L(own > 1 ? 'Supprimer ce profil supprime aussi ses {0} règles.' : 'Supprimer ce profil supprime aussi sa règle.', own))], async () => {
+    await save('profile', { id: p?.id || '', name: name.value });
+    if (!p) toast(L('Profil créé. Choisissez-le dans le menu de gauche, puis réglez vos applications.'));
+  }, p ? L('Enregistrer') : L('Créer le profil'), p && (() => remove('profile', p.id)));
 }
 
 // ---------- filtres ----------
@@ -566,6 +605,8 @@ function settingsPage() {
   const sec = (t, ...c) => el('section', { class: 'set' }, el('h3', {}, t), c);
   fill(page, el('div', { class: 'head' }, el('h2', {}, L('Réglages'))),
     sec(L('Général'), meta.local && meta.autostart !== undefined && row(L('Démarrer avec Windows'), L('Copie Vanne dans Program Files et le lance à l’ouverture de session.'), chk('autostart', meta.autostart)), row(L('Suspendre toutes les règles'), '', chk('paused')), row(L('Langue'), '', el('select', { disabled: dis, onchange: async e => { await setting({ language: e.target.value }); location.reload(); } }, opt({ '': L('Comme Windows'), fr: 'Français', en: 'English' }, s.language || ''))), row(L('Unités de débit'), '', sel_('units', { bytes: L('Octets (Ko/s, Mo/s)'), bits: 'Bits (kbit/s, Mbit/s)' }))),
+    meta.local && sec(L('Mises à jour'), row(L('Chercher une nouvelle version chaque jour'), L('Interroge GitHub. Rien n’est téléchargé sans vous.'), el('input', { type: 'checkbox', checked: s.updates === 'on', disabled: dis, onchange: tryDo(async e => { const on = e.target.checked; await setting({ updates: on ? 'on' : 'off' }); if (on) await checkUpdate(); }) })),
+      el('div', { class: 'row' }, !dis && el('button', { class: 'btn', onclick: tryDo(checkUpdate) }, L('Vérifier maintenant')), meta.latest && [L('Vanne {0} est disponible.', meta.latest), updateLink()])),
     sec(L('Débit de votre ligne'), el('p', { class: 'mute' }, L('Sert aux priorités. Indiquez la valeur d’un test de débit pour de meilleurs résultats ; vide, Vanne retient le plus haut débit observé.')), row(L('Descente'), snap ? L('Maximum observé : {0}', fmtRate(snap.peak[0])) : '', cap('capDown')), row(L('Montée'), snap ? L('Maximum observé : {0}', fmtRate(snap.peak[1])) : '', cap('capUp'))),
     sec(L('Pare-feu'), row(L('Connexions Internet sans règle'), L('Le DNS et le DHCP de Windows passent toujours.'), sel_('defaultAction', ACTIONS)), row(L('Demander aussi pour les connexions entrantes'), '', chk('askIncoming')), row(L('Délai pour répondre'), L('En secondes'), num('askTimeout', 5, 120)), row(L('Sans réponse'), '', sel_('askFallback', { allow: L('Autoriser cette fois'), deny: L('Bloquer cette fois') }))),
     meta.local && remoteSection(sec, row, chk, num),

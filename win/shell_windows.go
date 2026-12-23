@@ -7,7 +7,11 @@ import (
 	"bytes"
 	"image"
 	"image/png"
+	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -38,6 +42,7 @@ var (
 	pLoadImage     = user32.NewProc("LoadImageW")
 	pCreateMenu    = user32.NewProc("CreatePopupMenu")
 	pAppendMenu    = user32.NewProc("AppendMenuW")
+	pCheckRadio    = user32.NewProc("CheckMenuRadioItem")
 	pTrackMenu     = user32.NewProc("TrackPopupMenu")
 	pDestroyMenu   = user32.NewProc("DestroyMenu")
 	pCursorPos     = user32.NewProc("GetCursorPos")
@@ -137,6 +142,8 @@ type notifyData struct {
 type MenuItem struct {
 	Label   string // vide : séparateur
 	Checked bool
+	Radio   bool // coche ronde : un seul choix possible
+	Off     bool // titre, non cliquable
 	Do      func()
 }
 
@@ -147,6 +154,8 @@ type Tray struct {
 	icon    uintptr
 	taskbar uint32
 	ready   chan struct{}
+	mu      sync.Mutex
+	tip     string
 }
 
 const (
@@ -162,12 +171,14 @@ func put(dst []uint16, s string) {
 	copy(dst, u)
 }
 
-func NewTray() *Tray { return &Tray{ready: make(chan struct{})} }
+func NewTray() *Tray { return &Tray{ready: make(chan struct{}), tip: "Vanne"} }
 
 func (t *Tray) data(flags uint32) *notifyData {
 	d := &notifyData{hwnd: t.hwnd, id: 1, flags: flags, callback: wmTray, icon: t.icon}
 	d.size = uint32(unsafe.Sizeof(*d))
-	put(d.tip[:], "Vanne")
+	t.mu.Lock()
+	put(d.tip[:], t.tip)
+	t.mu.Unlock()
 	return d
 }
 
@@ -183,6 +194,18 @@ func (t *Tray) Balloon(title, text string) {
 	pNotifyIcon.Call(1, uintptr(unsafe.Pointer(d)))
 }
 
+// Tip change le texte affiché au survol de l'icône.
+func (t *Tray) Tip(s string) {
+	<-t.ready
+	t.mu.Lock()
+	same := t.tip == s
+	t.tip = s
+	t.mu.Unlock()
+	if !same {
+		pNotifyIcon.Call(1, uintptr(unsafe.Pointer(t.data(4))))
+	}
+}
+
 func (t *Tray) Quit() { <-t.ready; pPostMessage.Call(t.hwnd, wmQuit, 0, 0) }
 
 // Run tient la boucle de messages jusqu'à Quit.
@@ -195,7 +218,7 @@ func (t *Tray) Run() {
 	t.icon, _, _ = pLoadImage.Call(inst, 1, 1, 0, 0, 0x40)
 	proc := windows.NewCallback(func(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 		switch {
-		case msg == wmTray && uint32(l)&0xffff == 0x202: // clic gauche
+		case msg == wmTray && (uint32(l)&0xffff == 0x202 || uint32(l)&0xffff == 0x405): // clic gauche, ou clic sur une notification
 			go t.Open()
 			return 0
 		case msg == wmTray && uint32(l)&0xffff == 0x205: // clic droit
@@ -248,13 +271,19 @@ func (t *Tray) popup() {
 		if it.Checked {
 			f = 8
 		}
-		pAppendMenu.Call(menu, f, uintptr(i+1), utf(it.Label))
+		if it.Off {
+			f |= 1
+		}
+		pAppendMenu.Call(menu, f, uintptr(i+1), utf(strings.ReplaceAll(it.Label, "&", "&&")))
+		if it.Checked && it.Radio {
+			pCheckRadio.Call(menu, uintptr(i+1), uintptr(i+1), uintptr(i+1), 0)
+		}
 	}
 	var pt [2]int32
 	pCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	pForeground.Call(t.hwnd)
 	r, _, _ := pTrackMenu.Call(menu, 0x100|0x2, uintptr(pt[0]), uintptr(pt[1]), 0, t.hwnd, 0)
-	if r > 0 && int(r) <= len(items) {
+	if r > 0 && int(r) <= len(items) && items[r-1].Do != nil {
 		go items[r-1].Do()
 	}
 }
@@ -284,6 +313,19 @@ var (
 		return 0
 	})
 )
+
+// OpenURL ouvre une page dans le navigateur. Passer par l'Explorateur évite de lancer le
+// navigateur avec les droits administrateur de Vanne.
+func OpenURL(u string) {
+	dir, err := windows.GetSystemWindowsDirectory()
+	if err != nil || !strings.HasPrefix(u, "https://") {
+		return
+	}
+	c := exec.Command(filepath.Join(dir, "explorer.exe"), u)
+	if c.Start() == nil {
+		go c.Wait()
+	}
+}
 
 // Focus ramène au premier plan la fenêtre d'un processus.
 func Focus(pid int) {

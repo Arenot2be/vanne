@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"vanne/core"
+	"vanne/maj"
 	"vanne/store"
 	"vanne/tr"
 )
@@ -54,6 +55,8 @@ type Server struct {
 	// Autostart lit (nil) ou change le démarrage avec Windows.
 	Autostart func(set *bool) (bool, error)
 	Changed   func()
+	Version   string
+	OpenURL   func(string) // ouvre le navigateur du PC ; nil : l'interface affiche un lien
 
 	mu     sync.Mutex
 	cfg    *core.Config
@@ -63,6 +66,7 @@ type Server struct {
 	remote *http.Server
 	remErr string
 	icons  sync.Map
+	latest string // version plus récente que la nôtre, vide sinon
 }
 
 type session struct {
@@ -119,6 +123,9 @@ func (s *Server) update(f func(c *core.Config) error) error {
 	}
 	if n.Tags == nil {
 		n.Tags = map[string][]string{}
+	}
+	if err := n.CheckProfiles(); err != nil {
+		return err
 	}
 	if err := s.Eng.SetConfig(n); err != nil {
 		s.Eng.SetConfig(s.cfg)
@@ -247,7 +254,10 @@ func (s *Server) Handler(local bool) http.Handler {
 		for _, u := range s.cfg.Users {
 			c.Users = append(c.Users, core.User{Name: u.Name, Role: u.Role})
 		}
-		out := map[string]any{"config": c, "ver": s.ver, "role": x.role, "user": x.user, "local": local, "info": s.Info, "remoteError": s.remErr}
+		out := map[string]any{"config": c, "ver": s.ver, "role": x.role, "user": x.user, "local": local, "info": s.Info, "remoteError": s.remErr, "canOpen": local && s.OpenURL != nil}
+		if s.latest != "" {
+			out["latest"], out["latestURL"] = s.latest, maj.Page(s.latest)
+		}
 		s.mu.Unlock()
 		if s.Autostart != nil {
 			on, _ := s.Autostart(nil)
@@ -500,6 +510,94 @@ func (s *Server) Handler(local bool) http.Handler {
 			return nil
 		}))
 	})
+	h("POST /api/profile", admin, func(w http.ResponseWriter, r *http.Request) error {
+		var n core.Profile
+		if err := json.NewDecoder(r.Body).Decode(&n); err != nil {
+			return err
+		}
+		if n.Name = strings.TrimSpace(n.Name); len([]rune(n.Name)) > 40 {
+			return errors.New(tr.T("nom de profil trop long (40 caractères au plus)"))
+		}
+		created := n.ID == ""
+		if created {
+			n.ID = core.NewID()
+		}
+		err := s.update(func(c *core.Config) error {
+			at := -1
+			for i, p := range c.Profiles {
+				if p.ID == n.ID {
+					at = i
+				} else if strings.EqualFold(p.Name, n.Name) {
+					return errors.New(tr.T("un profil porte déjà ce nom"))
+				}
+			}
+			switch {
+			case at >= 0:
+				c.Profiles[at] = n
+			case created:
+				c.Profiles = append(c.Profiles, n)
+			default:
+				return errors.New(tr.T("ce profil n'existe plus"))
+			}
+			return nil
+		})
+		if err == nil {
+			send(w, n)
+		}
+		return err
+	})
+	// Les règles propres au profil partent avec lui : sans profil, elles agiraient tout le temps.
+	h("DELETE /api/profile/{id}", admin, func(w http.ResponseWriter, r *http.Request) error {
+		id := r.PathValue("id")
+		return ok(w, s.update(func(c *core.Config) error {
+			keep, gone := []*core.Rule{}, map[string]bool{}
+			for _, x := range c.Rules {
+				left := []string{}
+				for _, p := range x.Profiles {
+					if p != id {
+						left = append(left, p)
+					}
+				}
+				if len(x.Profiles) > 0 && len(left) == 0 {
+					gone[x.ID] = true
+					continue
+				}
+				x.Profiles = left
+				keep = append(keep, x)
+			}
+			for _, x := range keep {
+				if x.OnQuota != "" && gone[x.OnQuota] {
+					return fmt.Errorf(tr.T("la règle « %s » dépend de ce quota : modifiez-la ou supprimez-la d'abord"), x.Name)
+				}
+			}
+			ps := []core.Profile{}
+			for _, p := range c.Profiles {
+				if p.ID != id {
+					ps = append(ps, p)
+				}
+			}
+			c.Rules, c.Profiles = keep, ps
+			if c.Settings.Profile == id {
+				c.Settings.Profile = ""
+			}
+			return nil
+		}))
+	})
+	h("POST /api/update/check", admin, func(w http.ResponseWriter, r *http.Request) error {
+		v, err := s.checkUpdate(r.Context())
+		if err != nil {
+			return err
+		}
+		if v != "" { // vue dans l'interface : inutile de la notifier ensuite
+			s.update(func(c *core.Config) error { c.Settings.UpdateTold, c.Settings.UpdateSkip = v, ""; return nil })
+		}
+		send(w, map[string]string{"latest": v})
+		return nil
+	})
+	h("POST /api/update/open", admin, func(w http.ResponseWriter, r *http.Request) error {
+		s.OpenUpdate()
+		return ok(w, nil)
+	})
 	h("POST /api/tags", admin, func(w http.ResponseWriter, r *http.Request) error {
 		var b struct {
 			App  string
@@ -541,6 +639,9 @@ func (s *Server) Handler(local bool) http.Handler {
 			}
 			if n.Language != "" && n.Language != "fr" && n.Language != "en" {
 				return errors.New(tr.T("langue inconnue"))
+			}
+			if n.Updates != "" && n.Updates != "on" && n.Updates != "off" {
+				return errors.New(tr.T("réglage inconnu"))
 			}
 			if n.RemotePort < 1024 || n.RemotePort > 65535 {
 				return errors.New(tr.T("le port doit être compris entre 1024 et 65535"))
@@ -667,7 +768,10 @@ func (s *Server) Handler(local bool) http.Handler {
 			}
 		}
 		return ok(w, s.update(func(c *core.Config) error {
-			c.Rules, c.Filters, c.Tags = n.Rules, n.Filters, n.Tags
+			c.Rules, c.Filters, c.Tags, c.Profiles, c.Settings.Profile = n.Rules, n.Filters, n.Tags, n.Profiles, ""
+			if c.Profiles == nil {
+				c.Profiles = []core.Profile{}
+			}
 			if c.Rules == nil {
 				c.Rules = []*core.Rule{}
 			}

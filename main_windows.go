@@ -98,6 +98,7 @@ func agent(quiet bool) {
 	srv.Icon, srv.Autostart = win.Icon, win.Autostart
 	host, _ := os.Hostname()
 	srv.Info = map[string]any{"version": version, "host": host}
+	srv.Version, srv.OpenURL = version, win.OpenURL
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -148,13 +149,28 @@ func agent(quiet bool) {
 	tray.Open = func() { show(&main_, false) }
 	tray.Menu = func() []win.MenuItem {
 		p := srv.Settings().Paused
-		return []win.MenuItem{
-			{Label: tr.T("Ouvrir Vanne"), Do: func() { show(&main_, false) }},
-			{Label: tr.T("Suspendre toutes les règles"), Checked: p, Do: func() { srv.SetPaused(!p) }},
-			{},
-			{Label: tr.T("Quitter"), Do: tray.Quit},
+		m := []win.MenuItem{{Label: tr.T("Ouvrir Vanne"), Do: func() { show(&main_, false) }}}
+		if v := srv.Latest(); v != "" {
+			m = append(m, win.MenuItem{Label: fmt.Sprintf(tr.T("Télécharger Vanne %s"), v), Do: srv.OpenUpdate})
 		}
+		if ps, cur := srv.Profiles(); len(ps) > 0 {
+			m = append(m, win.MenuItem{}, win.MenuItem{Label: tr.T("Profil"), Off: true})
+			for _, x := range append([]core.Profile{{Name: tr.T("Normal")}}, ps...) {
+				m = append(m, win.MenuItem{Label: x.Name, Checked: x.ID == cur, Radio: true, Do: func() { srv.SetProfile(x.ID) }})
+			}
+		}
+		return append(m, win.MenuItem{},
+			win.MenuItem{Label: tr.T("Suspendre toutes les règles"), Checked: p, Do: func() { srv.SetPaused(!p) }},
+			win.MenuItem{Label: tr.T("Quitter"), Do: tray.Quit})
 	}
+	go func() {
+		for ; ; time.Sleep(time.Second) {
+			tray.Tip(srv.Tip())
+		}
+	}()
+	go srv.WatchUpdates(30*time.Second, time.Hour, func(v string) {
+		tray.Balloon(fmt.Sprintf(tr.T("Vanne %s est disponible"), v), tr.T("Cliquez ici pour ouvrir Vanne et la télécharger."))
+	})
 	if !quiet {
 		go show(&main_, false)
 	}

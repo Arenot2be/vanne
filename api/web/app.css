@@ -36,6 +36,12 @@ nav button[aria-current]{background:var(--petrol);color:var(--on-petrol)}
 nav .state{margin-top:auto;font-size:12px;color:var(--mute);padding:10px}
 nav .state b{display:block;color:var(--ink);font-weight:600}
 
+[hidden]{display:none!important}
+.prof{margin-top:auto;padding:10px 10px 0;display:grid;gap:4px;font-size:12px;color:var(--mute)}
+.prof select{width:100%;font-size:14px;color:var(--ink)}
+.prof:not([hidden])+.state{margin-top:0}
+.profs{display:flex;gap:8px 14px;align-items:center;flex-wrap:wrap;background:var(--panel);padding:8px 10px;margin-bottom:12px}
+a.btn{text-decoration:none}
 .page{overflow:auto;padding:16px 20px 40px;min-width:0}
 .head{display:flex;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap}
 .head .sp{flex:1}
@@ -79,7 +85,7 @@ tr.conn td{padding:4px 10px;font-size:13px;background:var(--soft)}
 tr.conn td:first-child{padding-left:61px}
 tr.conn.denied{color:var(--bad)}
 
-.valve{width:186px}
+.valve{width:186px;user-select:none;-webkit-user-select:none}
 .valve .top{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font:15px var(--num);font-variant-numeric:tabular-nums}
 .valve .lim{border:0;background:none;padding:0 2px;font:13px var(--num);color:var(--mute)}
 .valve .lim:hover{text-decoration:underline}
@@ -153,5 +159,5 @@ dialog form{display:grid;gap:14px;padding:20px}
 @media (max-width:700px){.split .info{grid-template-columns:minmax(0,1fr)}.split .info dl{grid-row:auto}}
 @media (max-width:700px){
   #root{grid-template:auto auto 1fr/1fr}.gauge{grid-template-columns:140px 1fr;height:104px}.read{padding-left:12px}.read div{font-size:19px}
-  nav{flex-direction:row;padding:6px;overflow-x:auto}nav button{white-space:nowrap}nav .state{display:none}
+  nav{flex-direction:row;padding:6px;overflow-x:auto}nav button{white-space:nowrap}nav .state{display:none}.prof{margin:0 0 0 auto;padding:0;display:flex;align-items:center}
   .page{padding:12px 12px 40px}.scroll{overflow-x:auto}.set .field,.field{grid-template-columns:1fr}.two{grid-template-columns:1fr}}

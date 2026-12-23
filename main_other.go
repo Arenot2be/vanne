@@ -11,9 +11,11 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"time"
 
 	"vanne/api"
 	"vanne/core"
+	"vanne/maj"
 	"vanne/sim"
 	"vanne/store"
 	"vanne/tr"
@@ -38,6 +40,10 @@ func main() {
 		log.Fatal(err)
 	}
 	s.Info = map[string]any{"version": "démo", "host": "demo"}
+	s.Version = os.Getenv("VANNE_VERSION")
+	if u := os.Getenv("VANNE_MAJ"); u != "" {
+		maj.Source = u
+	}
 	on := false
 	s.Autostart = func(v *bool) (bool, error) {
 		if v != nil {
@@ -48,6 +54,13 @@ func main() {
 	sim.Run(e)
 	e.Run()
 	s.ApplyRemote()
+	go s.WatchUpdates(time.Second, time.Second, func(v string) { log.Println("notification :", v) })
+	go func() {
+		for os.Getenv("VANNE_BULLE") != "" {
+			time.Sleep(3 * time.Second)
+			log.Printf("bulle : %q", s.Tip())
+		}
+	}()
 	fmt.Printf("http://127.0.0.1:47810/auth?t=%s\n", s.Token)
 	log.Fatal(http.ListenAndServe("127.0.0.1:47810", s.Handler(true)))
 }

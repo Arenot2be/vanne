@@ -27,6 +27,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: { go-version-file: go.mod }
       - run: gcc -shared -O1 -o divert/testdata/fake.dll divert/testdata/fake.c
+      - run: go test -v ./win ./api ./maj
       - run: go test -v ./divert
       - name: Route IPv6 factice
         shell: pwsh

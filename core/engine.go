@@ -351,7 +351,7 @@ func (e *Engine) refresh(now time.Time, force bool) (notes []string) {
 			}
 			r.used = 0
 		}
-		on := r.Enabled && r.scheduled(now)
+		on := r.Enabled && r.scheduled(now) && r.inProfile(e.set.Profile)
 		hit := on && r.used >= r.Bytes
 		if hit && !r.reached {
 			notes = append(notes, r.Rule.Name)
@@ -364,12 +364,32 @@ func (e *Engine) refresh(now time.Time, force bool) (notes []string) {
 	}
 	e.hasPrio = false
 	need := e.set.DefaultAction != "allow"
+	on := map[*rt]bool{}
+	type same struct {
+		kind, dir string
+		target    Target
+	}
+	owned := map[same]bool{} // réglages du profil choisi : ils remplacent le même réglage général
+	id := func(r *rt) same {
+		if r.Kind == "priority" {
+			return same{r.Kind, "", r.Target}
+		}
+		return same{r.Kind, r.Dir, r.Target}
+	}
+	for _, r := range e.rules {
+		if r.Kind != "quota" {
+			on[r] = r.Enabled && r.scheduled(now) && r.inProfile(e.set.Profile) && (r.OnQuota == "" || reached[r.OnQuota])
+			if on[r] && len(r.Profiles) > 0 {
+				owned[id(r)] = true
+			}
+		}
+	}
 	for _, r := range e.rules {
 		if r.Kind == "quota" {
 			need = need || r.reached && r.OnReach != "notify"
 			continue
 		}
-		on := r.Enabled && r.scheduled(now) && (r.OnQuota == "" || reached[r.OnQuota])
+		on := on[r] && (len(r.Profiles) > 0 || !owned[id(r)])
 		if on != r.active {
 			r.active, changed = on, true
 		}
@@ -1051,6 +1071,13 @@ func (e *Engine) Snapshot() *Snapshot {
 		s.Pending = append(s.Pending, &c)
 	}
 	return s
+}
+
+// Rates donne le débit total de la dernière seconde.
+func (e *Engine) Rates() [2]float64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.total
 }
 
 func (e *Engine) History(app string) [][2]float32 {
