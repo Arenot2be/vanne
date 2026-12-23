@@ -205,7 +205,8 @@ type Engine struct {
 	Send   func([]*Packet)
 	Notify func(title, text string)
 	OnAsk  func()
-	OnProc func() // un processus d'une application bloquée vient d'apparaître
+	Abort  func(local, remote netip.AddrPort) bool // ferme une connexion TCP dans Windows
+	OnProc func()                                  // un processus d'une application bloquée vient d'apparaître
 	res    Resolver
 	sink   Sink
 
@@ -369,7 +370,14 @@ func (e *Engine) refresh(now time.Time, force bool) (notes []string) {
 		kind, dir string
 		target    Target
 	}
-	owned := map[same]bool{} // réglages du profil choisi : ils remplacent le même réglage général
+	// Un réglage temporaire remplace le même réglage du profil, qui remplace le réglage général.
+	rank := func(r *rt) int {
+		if r.Temp {
+			return 2
+		}
+		return min(len(r.Profiles), 1)
+	}
+	top := map[same]int{}
 	id := func(r *rt) same {
 		if r.Kind == "priority" {
 			return same{r.Kind, "", r.Target}
@@ -379,8 +387,8 @@ func (e *Engine) refresh(now time.Time, force bool) (notes []string) {
 	for _, r := range e.rules {
 		if r.Kind != "quota" {
 			on[r] = r.Enabled && r.scheduled(now) && r.inProfile(e.set.Profile) && (r.OnQuota == "" || reached[r.OnQuota])
-			if on[r] && len(r.Profiles) > 0 {
-				owned[id(r)] = true
+			if on[r] {
+				top[id(r)] = max(top[id(r)], rank(r))
 			}
 		}
 	}
@@ -389,7 +397,7 @@ func (e *Engine) refresh(now time.Time, force bool) (notes []string) {
 			need = need || r.reached && r.OnReach != "notify"
 			continue
 		}
-		on := on[r] && (len(r.Profiles) > 0 || !owned[id(r)])
+		on := on[r] && rank(r) == top[id(r)]
 		if on != r.active {
 			r.active, changed = on, true
 		}
@@ -998,6 +1006,30 @@ func (e *Engine) ResetQuota(id string) {
 	}
 	e.refresh(time.Now(), true)
 	e.mu.Unlock()
+}
+
+// Cut ferme des connexions TCP en cours : celle d'identifiant id, ou toutes celles de l'application.
+func (e *Engine) Cut(id uint64, app string) (n int) {
+	e.mu.Lock()
+	var fs []*Flow
+	for _, f := range e.flows {
+		if f.Key.Proto == TCP && !f.closing && f.verdict != vDeny && (id != 0 && f.ID == id || app != "" && f.App.Key == app) {
+			fs = append(fs, f)
+		}
+	}
+	e.mu.Unlock()
+	if e.Abort == nil {
+		return 0
+	}
+	for _, f := range fs {
+		if e.Abort(f.Key.Local, f.Key.Remote) {
+			e.mu.Lock()
+			f.closing = true
+			e.mu.Unlock()
+			n++
+		}
+	}
+	return
 }
 
 // ---- Vue pour l'interface ----

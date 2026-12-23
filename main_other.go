@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/netip"
 	"os"
+	"path/filepath"
 	"time"
 
 	"vanne/api"
@@ -54,6 +56,13 @@ func main() {
 	sim.Run(e)
 	e.Run()
 	s.ApplyRemote()
+	e.Abort = func(_, _ netip.AddrPort) bool { return true }
+	s.Running = func(yield func(string, func() string) bool) { // « jeu » lancé tant que ce fichier existe
+		if _, err := os.Stat(filepath.Join(dir, "jeu")); err == nil {
+			yield("Arene.exe", func() string { return `D:\Jeux\Arene\Arene.exe` })
+		}
+	}
+	go s.Watch(500 * time.Millisecond)
 	go s.WatchUpdates(time.Second, time.Second, func(v string) { log.Println("notification :", v) })
 	go func() {
 		for os.Getenv("VANNE_BULLE") != "" {

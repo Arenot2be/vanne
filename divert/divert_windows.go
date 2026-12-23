@@ -227,7 +227,7 @@ func (d *Driver) inject(ps []*core.Packet) {
 // Start ouvre le pilote et lance la capture. Une erreur ici est définitive et explicite.
 func (d *Driver) Start(e *core.Engine) error {
 	d.eng = e
-	e.Send = d.Send
+	e.Send, e.Abort = d.Send, abort
 	e.OnProc = func() {
 		select {
 		case d.kick <- struct{}{}:

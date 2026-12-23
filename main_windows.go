@@ -98,7 +98,7 @@ func agent(quiet bool) {
 	srv.Icon, srv.Autostart = win.Icon, win.Autostart
 	host, _ := os.Hostname()
 	srv.Info = map[string]any{"version": version, "host": host}
-	srv.Version, srv.OpenURL = version, win.OpenURL
+	srv.Version, srv.OpenURL, srv.Running = version, win.OpenURL, win.Processes
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -168,6 +168,7 @@ func agent(quiet bool) {
 			tray.Tip(srv.Tip())
 		}
 	}()
+	go srv.Watch(2 * time.Second)
 	go srv.WatchUpdates(30*time.Second, time.Hour, func(v string) {
 		tray.Balloon(fmt.Sprintf(tr.T("Vanne %s est disponible"), v), tr.T("Cliquez ici pour ouvrir Vanne et la télécharger."))
 	})

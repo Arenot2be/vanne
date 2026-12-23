@@ -4,6 +4,8 @@
 package win
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -48,5 +50,21 @@ func TestTray(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Error("l'icône ne se ferme pas")
+	}
+}
+
+func TestProcesses(t *testing.T) {
+	self, _ := os.Executable()
+	n, found := 0, false
+	t0 := time.Now()
+	for name, path := range Processes {
+		n++
+		if strings.EqualFold(name, filepath.Base(self)) && strings.EqualFold(filepath.Base(path()), name) {
+			found = true
+		}
+	}
+	t.Logf("%d processus en %v", n, time.Since(t0))
+	if !found {
+		t.Error("processus courant introuvable")
 	}
 }

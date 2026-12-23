@@ -241,6 +241,25 @@ func TestVraiPilote(t *testing.T) {
 	cfg.Rules = nil
 	e.SetConfig(cfg)
 	time.Sleep(3 * time.Second)
+	// Couper une connexion, sans aucune règle (simple observation).
+	conn, err := net.DialTimeout("tcp", "dl.google.com:443", 8*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	id := uint64(0)
+	for _, f := range e.Snapshot().Flows {
+		if f.Local == conn.LocalAddr().String() {
+			id = f.ID
+		}
+	}
+	go func() { time.Sleep(200 * time.Millisecond); t.Log("connexions coupées : ", e.Cut(id, "")) }()
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, err = conn.Read(make([]byte, 1))
+	t.Log("connexion coupée : ", err)
+	if ne, ok := err.(net.Error); err == nil || ok && ne.Timeout() {
+		t.Error("la connexion devrait être coupée")
+	}
 	c = download()
 	r = rate(3 * time.Second)
 	t.Logf("sans règle : %.1f Mo/s", r/1e6)

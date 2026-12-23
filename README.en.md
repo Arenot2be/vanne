@@ -11,7 +11,8 @@ Per-application network traffic control for Windows 10 and 11 (64-bit). Free and
 - **Firewall**: allow, block or ask for each new connection
 - **Quotas**: notify, slow down or block once an amount of data is reached
 - **Schedules**, tags and filters to choose when and to what a rule applies
-- **Profiles** (“Gaming”, “Night”…) to switch settings in one click, from the window or the icon near the clock
+- **Profiles** (“Gaming”, “Night”…) to switch settings in one click, or automatically when a game starts
+- **Temporary settings** (“block for 1 hour”) and one-click cutting of a connection
 - **Statistics** and a connection log
 - **Remote access** protected by a password, off by default
 - **English and French** interface, following Windows or your choice in Settings

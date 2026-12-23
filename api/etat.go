@@ -18,11 +18,7 @@ import (
 func (s *Server) Profiles() ([]core.Profile, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.cfg.Profiles, s.cfg.Settings.Profile
-}
-
-func (s *Server) SetProfile(id string) error {
-	return s.update(func(c *core.Config) error { c.Settings.Profile = id; return nil })
+	return s.cfg.Profiles, s.profile(s.cfg)
 }
 
 func rate(v float64, bits bool) string {
@@ -54,11 +50,21 @@ func (s *Server) Tip() string {
 	} else {
 		for _, p := range ps {
 			if p.ID == cur {
-				l = append(l, fmt.Sprintf(tr.T("Profil : %s"), p.Name))
+				t := fmt.Sprintf(tr.T("Profil : %s"), p.Name)
+				if s.automatic() {
+					t += tr.T(" (automatique)")
+				}
+				l = append(l, t)
 			}
 		}
 	}
 	return strings.Join(l, "\n")
+}
+
+func (s *Server) automatic() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.auto != "" && !s.held
 }
 
 // checkUpdate rend la nouvelle version, ou "" si la nôtre est la dernière.

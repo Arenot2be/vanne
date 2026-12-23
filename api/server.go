@@ -56,7 +56,9 @@ type Server struct {
 	Autostart func(set *bool) (bool, error)
 	Changed   func()
 	Version   string
-	OpenURL   func(string) // ouvre le navigateur du PC ; nil : l'interface affiche un lien
+	// Running parcourt les processus en cours.
+	Running func(yield func(name string, path func() string) bool)
+	OpenURL func(string) // ouvre le navigateur du PC ; nil : l'interface affiche un lien
 
 	mu     sync.Mutex
 	cfg    *core.Config
@@ -66,6 +68,8 @@ type Server struct {
 	remote *http.Server
 	remErr string
 	icons  sync.Map
+	auto   string // profil demandé par une application en cours
+	held   bool   // choix fait à la main depuis : il l'emporte
 	latest string // version plus récente que la nôtre, vide sinon
 }
 
@@ -89,7 +93,7 @@ func New(e *core.Engine, st *store.Store, dir string) (*Server, error) {
 	}
 	s.cfg = c
 	tr.Apply(c.Settings.Language)
-	if err := e.SetConfig(c); err != nil {
+	if err := s.apply(c); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -118,21 +122,24 @@ func (s *Server) update(f func(c *core.Config) error) error {
 	b, _ := json.Marshal(s.cfg)
 	n := &core.Config{}
 	json.Unmarshal(b, n)
+	held := s.held
 	if err := f(n); err != nil {
+		s.held = held
 		return err
 	}
 	if n.Tags == nil {
 		n.Tags = map[string][]string{}
 	}
 	if err := n.CheckProfiles(); err != nil {
+		s.held = held
 		return err
 	}
-	if err := s.Eng.SetConfig(n); err != nil {
-		s.Eng.SetConfig(s.cfg)
+	if err := s.apply(n); err != nil {
+		s.apply(s.cfg)
 		return err
 	}
 	if err := s.St.SaveConfig(n); err != nil {
-		s.Eng.SetConfig(s.cfg)
+		s.apply(s.cfg)
 		return fmt.Errorf(tr.T("enregistrement impossible : %w"), err)
 	}
 	s.cfg = n
@@ -254,7 +261,8 @@ func (s *Server) Handler(local bool) http.Handler {
 		for _, u := range s.cfg.Users {
 			c.Users = append(c.Users, core.User{Name: u.Name, Role: u.Role})
 		}
-		out := map[string]any{"config": c, "ver": s.ver, "role": x.role, "user": x.user, "local": local, "info": s.Info, "remoteError": s.remErr, "canOpen": local && s.OpenURL != nil}
+		c.Settings.Profile = s.profile(s.cfg)
+		out := map[string]any{"auto": s.auto != "" && !s.held, "config": c, "ver": s.ver, "role": x.role, "user": x.user, "local": local, "info": s.Info, "remoteError": s.remErr, "canOpen": local && s.OpenURL != nil}
 		if s.latest != "" {
 			out["latest"], out["latestURL"] = s.latest, maj.Page(s.latest)
 		}
@@ -352,7 +360,9 @@ func (s *Server) Handler(local bool) http.Handler {
 			}
 			// Une règle pour une application passe avant les règles plus générales.
 			i := len(c.Rules)
-			if n.Target.Kind == "app" {
+			if n.Temp {
+				i = 0
+			} else if n.Target.Kind == "app" {
 				for j, x := range c.Rules {
 					if x.Target.Kind == "all" {
 						i = j
@@ -518,6 +528,13 @@ func (s *Server) Handler(local bool) http.Handler {
 		if n.Name = strings.TrimSpace(n.Name); len([]rune(n.Name)) > 40 {
 			return errors.New(tr.T("nom de profil trop long (40 caractères au plus)"))
 		}
+		apps := []string{}
+		for _, a := range n.Apps {
+			if a = strings.TrimSpace(a); a != "" && len(a) < 1000 && len(apps) < 50 {
+				apps = append(apps, a)
+			}
+		}
+		n.Apps = apps
 		created := n.ID == ""
 		if created {
 			n.ID = core.NewID()
@@ -628,8 +645,13 @@ func (s *Server) Handler(local bool) http.Handler {
 				return err
 			}
 		}
+		var pick struct{ Profile *string }
+		json.Unmarshal(body, &pick)
 		err = s.update(func(c *core.Config) error {
 			o := c.Settings
+			if pick.Profile != nil {
+				s.choose(c, *pick.Profile)
+			}
 			if err := json.Unmarshal(body, &c.Settings); err != nil {
 				return err
 			}
@@ -740,6 +762,21 @@ func (s *Server) Handler(local bool) http.Handler {
 		}
 		s.Eng.Answer(b.ID, b.Allow, b.Scope == "session" || b.Scope == "always")
 		return ok(w, nil)
+	})
+	h("POST /api/cut", admin, func(w http.ResponseWriter, r *http.Request) error {
+		var b struct {
+			ID  uint64
+			App string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+			return err
+		}
+		n := s.Eng.Cut(b.ID, b.App)
+		if n == 0 {
+			return errors.New(tr.T("aucune connexion n'a pu être coupée"))
+		}
+		send(w, map[string]int{"cut": n})
+		return nil
 	})
 	h("POST /api/quota/{id}/reset", admin, func(w http.ResponseWriter, r *http.Request) error {
 		s.Eng.ResetQuota(r.PathValue("id"))

@@ -51,12 +51,29 @@ type Rule struct {
 	Expires  *time.Time `json:"expires,omitempty"`
 	OnQuota  string     `json:"onQuota,omitempty"`  // active seulement une fois ce quota atteint
 	Profiles []string   `json:"profiles,omitempty"` // vide : dans tous les profils ; sinon remplace la même règle générale
+	Temp     bool       `json:"temp,omitempty"`     // réglage temporaire : remplace les autres, puis disparaît
 }
 
 // Profile regroupe des règles qui n'agissent que lorsqu'il est choisi (Settings.Profile).
 type Profile struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID   string   `json:"id"`
+	Name string   `json:"name"`
+	Apps []string `json:"apps,omitempty"` // applications qui choisissent ce profil en démarrant
+}
+
+// MatchProcess compare un processus à une entrée de Profile.Apps : nom de fichier (jeu.exe) ou
+// chemin complet, * admis.
+func MatchProcess(pat, name string, path func() string) bool {
+	pat, name = strings.ToLower(strings.TrimSpace(pat)), strings.ToLower(name)
+	base := pat[strings.LastIndexAny(pat, `\/`)+1:]
+	if pat == "" || !wild(base, name) {
+		return false
+	}
+	if base == pat {
+		return true
+	}
+	p := strings.ToLower(path())
+	return p == "" || wild(pat, p) // chemin refusé par Windows : le nom suffit
 }
 
 type Cond struct {
@@ -164,6 +181,9 @@ func (r *Rule) Validate() error {
 		}
 	default:
 		return errors.New(tr.T("type de règle inconnu"))
+	}
+	if r.Temp && (r.Expires == nil || r.Kind == "quota") {
+		return errors.New(tr.T("un réglage temporaire doit avoir une fin"))
 	}
 	for _, s := range r.Schedule {
 		if _, err := hhmm(s.From); err != nil {

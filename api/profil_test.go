@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -200,5 +201,90 @@ func TestRate(t *testing.T) {
 		if got := rate(c.v, c.bits); got != c.want {
 			t.Error(c, got)
 		}
+	}
+}
+
+func TestAutoProfile(t *testing.T) {
+	s, call := setup(t)
+	var mu sync.Mutex
+	run := []string{}
+	s.Running = func(yield func(string, func() string) bool) {
+		mu.Lock()
+		l := run
+		mu.Unlock()
+		for _, p := range l {
+			if !yield(p[strings.LastIndex(p, `\`)+1:], func() string { return p }) {
+				return
+			}
+		}
+	}
+	start := func(l ...string) { mu.Lock(); run = l; mu.Unlock(); time.Sleep(80 * time.Millisecond) }
+	add := func(name string, apps ...string) string {
+		_, out := call("POST", "/api/profile", map[string]any{"name": name, "apps": apps})
+		return out["id"].(string)
+	}
+	jeu, nuit := add("Jeu", "jeu.exe", `d:\jeux\*`), add("Nuit", "film.exe")
+	go s.Watch(5 * time.Millisecond)
+	want := func(what, id string, auto bool) {
+		t.Helper()
+		_, out := call("GET", "/api/config", nil)
+		got := out["config"].(map[string]any)["settings"].(map[string]any)["profile"]
+		if _, cur := s.Profiles(); got != id || cur != id || out["auto"] != auto {
+			t.Error(what, ":", got, cur, out["auto"])
+		}
+	}
+	want("rien", "", false)
+	start(`C:\Autre\jeu.exe`)
+	want("jeu lancé", jeu, true)
+	start(`C:\film.exe`, `C:\jeu.exe`)
+	want("deux profils : le premier", jeu, true)
+	start(`C:\film.exe`)
+	want("il reste le film", nuit, true)
+	start()
+	want("tout fermé", "", false)
+	start(`D:\Jeux\Arene\x.exe`)
+	want("dossier de jeux", jeu, true)
+	call("POST", "/api/settings", map[string]string{"profile": ""})
+	want("choix à la main", "", false)
+	call("POST", "/api/settings", map[string]bool{"askIncoming": true})
+	want("autre réglage", "", false)
+	start()
+	start(`C:\jeu.exe`)
+	want("jeu relancé", jeu, true)
+	call("DELETE", "/api/profile/"+jeu, nil)
+	time.Sleep(50 * time.Millisecond)
+	want("profil supprimé", "", false)
+}
+
+func TestTemporary(t *testing.T) {
+	s, call := setup(t)
+	rule := func(id string, end time.Duration) (int, map[string]any) {
+		r := core.Rule{ID: id, Name: id, Kind: "limit", Enabled: true, Target: core.Target{Kind: "app", ID: "a"}, Dir: "down", Rate: 1000}
+		if end != 0 {
+			x := time.Now().Add(end)
+			r.Temp, r.Expires = true, &x
+		}
+		return call("POST", "/api/rule", r)
+	}
+	active := func() (n string) {
+		for _, r := range s.Eng.Snapshot().Rules {
+			if r.Active {
+				n += r.ID
+			}
+		}
+		return
+	}
+	rule("a", 0)
+	rule("t", 300*time.Millisecond)
+	if active() != "t" || s.cfg.Rules[0].ID != "t" {
+		t.Error("le réglage temporaire devrait remplacer l'autre", active())
+	}
+	if code, _ := call("POST", "/api/rule", map[string]any{"kind": "limit", "dir": "down", "rate": 1000, "temp": true, "target": map[string]string{"kind": "all"}}); code != 400 {
+		t.Error("réglage temporaire sans fin accepté")
+	}
+	time.Sleep(350 * time.Millisecond)
+	s.dropExpired(time.Now())
+	if active() != "a" || len(s.cfg.Rules) != 1 {
+		t.Error("le réglage habituel devrait revenir", active(), len(s.cfg.Rules))
 	}
 }

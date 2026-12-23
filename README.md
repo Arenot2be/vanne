@@ -13,7 +13,8 @@ Contrôle du trafic réseau par application, pour Windows 10 et 11 (64 bits). Gr
 - **Pare-feu** : autoriser, bloquer ou demander à chaque nouvelle connexion
 - **Quotas** : prévenir, ralentir ou bloquer une fois le volume atteint
 - **Horaires**, étiquettes et filtres pour préciser quand et à quoi s'applique une règle
-- **Profils** (« Jeu », « Nuit »…) pour changer de réglages en un clic, depuis la fenêtre ou l'icône près de l'horloge
+- **Profils** (« Jeu », « Nuit »…) pour changer de réglages en un clic, ou automatiquement quand un jeu démarre
+- **Réglages temporaires** (« bloquer pendant 1 heure ») et coupure d'une connexion en un clic
 - **Statistiques** et journal des connexions
 - **Accès à distance** protégé par mot de passe, désactivé au départ
 - Interface en **français et en anglais**, selon la langue de Windows ou votre choix dans Réglages
